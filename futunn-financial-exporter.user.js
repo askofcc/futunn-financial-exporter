@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         富途牛牛财务表格导出
 // @namespace    futunn-financial-exporter
-// @version      0.3.1
+// @version      0.3.2
 // @description  把富途牛牛当前页面展示的财务表格（资产负债表/利润表/现金流量表等）导出为 CSV/TSV，并捕获页面 K 线数据（季K/月K/年K等）导出 CSV；口径、报表、公司均不写死，页面显示什么导什么。
 // @homepageURL  https://github.com/askofcc/futunn-financial-exporter
 // @supportURL   https://github.com/askofcc/futunn-financial-exporter/issues
@@ -1051,7 +1051,7 @@
       '<button data-role="tsv" style="flex:1;padding:6px 0;border:1px solid #ddd;border-radius:6px;background:#fff;cursor:pointer">复制 TSV</button>' +
       '</div>' +
       '<div style="border-top:1px solid #eee;margin-top:10px;padding-top:8px">' +
-      '<div style="font-weight:600;margin-bottom:2px">K线导出</div>' +
+      '<div style="font-weight:600;margin-bottom:2px">K线导出 <span style="color:#bbb;font-weight:400;font-size:11px">v0.3.2</span></div>' +
       '<div data-role="kstatus" style="color:#888;font-size:12px;margin-bottom:6px">尚未捕获（图表加载后自动捕获当前周期）</div>' +
       '<div style="display:flex;gap:6px">' +
       '<button data-role="kcsv" style="flex:1;padding:6px 0;border:0;border-radius:6px;background:#ff6a00;color:#fff;cursor:pointer">下载 CSV</button>' +
@@ -1154,9 +1154,11 @@
 
   function ingestInitialState() {
     try {
+      if (currentKline) return;
       var state = window.__INITIAL_STATE__;
       if (!state || typeof state !== 'object') return;
-      var datasets = extractKlineDatasets(state);
+      var datasets = extractKlineDatasets(state.stock_charts_data || state);
+      if (!datasets.length && state.stock_charts_data) datasets = extractKlineDatasets(state);
       datasets.forEach(function (ds) {
         var entry = { period: ds.period, kind: ds.kind, candles: ds.candles, urlPath: '(initial-state)', sampleKeys: ds.sampleKeys };
         capturedKline[ds.period] = entry;
@@ -1198,6 +1200,13 @@
     domInited = true;
     ingestInitialState();
     ensurePanel();
+    [1000, 3000, 6000].forEach(function (ms) {
+      setTimeout(function () {
+        ingestInitialState();
+        var panel = document.getElementById(PANEL_ID);
+        if (panel) refreshKlineSection(panel);
+      }, ms);
+    });
     observer.observe(document.body, { childList: true, subtree: true });
   }
   if (document.body) initDom();
