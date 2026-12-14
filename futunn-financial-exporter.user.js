@@ -1,0 +1,1026 @@
+// ==UserScript==
+// @name         富途牛牛财务表格导出
+// @namespace    futunn-financial-exporter
+// @version      0.2.0
+// @description  把富途牛牛当前页面展示的财务表格（资产负债表/利润表/现金流量表等）导出为 CSV/TSV，并捕获页面 K 线数据（季K/月K/年K等）导出 CSV；口径、报表、公司均不写死，页面显示什么导什么。
+// @homepageURL  https://github.com/askofcc/futunn-financial-exporter
+// @supportURL   https://github.com/askofcc/futunn-financial-exporter/issues
+// @downloadURL  https://raw.githubusercontent.com/askofcc/futunn-financial-exporter/main/futunn-financial-exporter.user.js
+// @updateURL    https://raw.githubusercontent.com/askofcc/futunn-financial-exporter/main/futunn-financial-exporter.user.js
+// @match        *://www.futunn.com/stock/*
+// @match        *://www.futu.com/stock/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  /* ================= 纯逻辑核心（可在 Node 里单测） ================= */
+
+  // 期间表头形如 2026/Q9、2025/FY、2026/H1、2026/Q1
+  var PERIOD_RE = /^\d{4}\/(FY|Q[1-9]|H[12])$/;
+  // 同比片段形如 +13.19% / -4.51%
+  var YOY_RE = /^[+-]\d+(?:\.\d+)?%$/;
+  var MISSING = { '--': 1, '-': 1, '—': 1, '': 1 };
+
+  function median(nums) {
+    if (!nums.length) return 0;
+    var s = nums.slice().sort(function (a, b) { return a - b; });
+    var m = Math.floor(s.length / 2);
+    return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+  }
+
+  function centerX(it) { return (it.left + it.right) / 2; }
+  function centerY(it) { return (it.top + it.bottom) / 2; }
+
+  // 在叶子文本元素里找期间表头：同排、数量最多的一组期间文本
+  function findPeriodHeader(leaves) {
+    var cands = leaves.filter(function (it) { return PERIOD_RE.test(it.text); });
+    if (cands.length < 2) return null;
+    // 按中心 Y 聚类
+    var clusters = [];
+    cands.slice().sort(function (a, b) { return centerY(a) - centerY(b); }).forEach(function (it) {
+      var cy = centerY(it);
+      var hit = null;
+      for (var i = 0; i < clusters.length; i++) {
+        if (Math.abs(clusters[i].cy - cy) <= 8) { hit = clusters[i]; break; }
+      }
+      if (hit) {
+        hit.items.push(it);
+        hit.cy = hit.items.reduce(function (s, x) { return s + centerY(x); }, 0) / hit.items.length;
+      } else {
+        clusters.push({ cy: cy, items: [it] });
+      }
+    });
+    // 评分：期间个数为主，左侧同排有「币种」加分（主财务表的特征）
+    var currencyLeaves = leaves.filter(function (it) { return it.text.indexOf('币种') >= 0; });
+    var best = null;
+    clusters.forEach(function (cl) {
+      // 同一 x 附近的重复期间去重（粘性列等可能重复渲染）
+      var items = cl.items.slice().sort(function (a, b) { return centerX(a) - centerX(b); });
+      var dedup = [];
+      items.forEach(function (it) {
+        var last = dedup[dedup.length - 1];
+        if (last && Math.abs(centerX(last) - centerX(it)) < 10) return;
+        dedup.push(it);
+      });
+      var score = dedup.length * 10;
+      var firstX = centerX(dedup[0]);
+      currencyLeaves.forEach(function (c) {
+        if (Math.abs(centerY(c) - cl.cy) <= 12 && centerX(c) < firstX) score += 5;
+      });
+      if (!best || score > best.score) best = { score: score, cy: cl.cy, items: dedup };
+    });
+    if (!best || best.items.length < 2) return null;
+    var periods = best.items.map(function (it) { return it.text; });
+    var centers = best.items.map(centerX);
+    var diffs = [];
+    for (var i = 1; i < centers.length; i++) diffs.push(centers[i] - centers[i - 1]);
+    var spacing = median(diffs) || 120;
+    // 表格左边缘：优先用同排「币种」元素的左边缘，否则按指标列宽估算
+    var tableLeft = null;
+    currencyLeaves.forEach(function (c) {
+      if (Math.abs(centerY(c) - best.cy) <= 12 && centerX(c) < centers[0]) {
+        if (tableLeft === null || c.left < tableLeft) tableLeft = c.left;
+      }
+    });
+    if (tableLeft === null) tableLeft = best.items[0].left - 340;
+    return {
+      periods: periods,
+      centers: centers,
+      spacing: spacing,
+      headerCy: best.cy,
+      headerBottom: Math.max.apply(null, best.items.map(function (it) { return it.bottom; })),
+      firstDataBoundary: centers[0] - spacing / 2,
+      lastDataBoundary: centers[centers.length - 1] + spacing / 2,
+      tableLeft: tableLeft
+    };
+  }
+
+  // 一个数据格内的文本片段 -> { yoy, value }
+  // 显示同比时每格两个片段：同比在前、数值在后；缺失为 --
+  function parseCellTokens(tokens) {
+    // 数值与单位、百分比与 % 可能被拆成两个片段，先合并
+    var texts = [];
+    tokens.forEach(function (t) {
+      if (/^(%|万亿|亿|千万|百万|万|千|元|倍)$/.test(t.text) && texts.length) {
+        texts[texts.length - 1] += t.text;
+      } else {
+        texts.push(t.text);
+      }
+    });
+    if (!texts.length) return { yoy: '', value: '' };
+    if (texts.length >= 2 && (YOY_RE.test(texts[0]) || texts[0] === '--')) {
+      return { yoy: texts[0], value: texts.slice(1).join(' ') };
+    }
+    return { yoy: '', value: texts.join(' ') };
+  }
+
+  // 以指标列的叶子元素为行锚点，把数据区叶子按列归位
+  // 这样无论同比与数值是左右排还是上下排，都能归到同一行
+  function buildGrid(leaves, header) {
+    var below = leaves.filter(function (it) { return centerY(it) > header.headerCy + 8; });
+    var labelCands = below.filter(function (it) {
+      return centerX(it) < header.firstDataBoundary &&
+        it.left >= header.tableLeft - 12 &&
+        !PERIOD_RE.test(it.text);
+    }).sort(function (a, b) { return centerY(a) - centerY(b); });
+    var dataLeaves = below.filter(function (it) {
+      var cx = centerX(it);
+      return cx >= header.firstDataBoundary && cx <= header.lastDataBoundary;
+    });
+    if (!labelCands.length) return null;
+
+    // 合并同一指标名被拆成的多个片段（纵向相距很近的标签片段）
+    var labelRows = [];
+    labelCands.forEach(function (it) {
+      var last = labelRows[labelRows.length - 1];
+      if (last && Math.abs(centerY(it) - last.cy) <= 7) {
+        if (last.parts.indexOf(it.text) < 0) last.parts.push(it.text);
+        last.cy = (last.cy + centerY(it)) / 2;
+      } else {
+        labelRows.push({ cy: centerY(it), parts: [it.text] });
+      }
+    });
+    var gaps = [];
+    for (var i = 1; i < labelRows.length; i++) gaps.push(labelRows[i].cy - labelRows[i - 1].cy);
+    var rowSpacing = median(gaps.filter(function (g) { return g > 12; })) || 40;
+
+    var rows = labelRows.map(function (lr) {
+      return { label: lr.parts.join(''), cy: lr.cy, cells: header.periods.map(function () { return []; }) };
+    });
+    dataLeaves.forEach(function (it) {
+      // 归到最近的行锚点
+      var bestRow = -1, bestDy = Infinity;
+      for (var r = 0; r < rows.length; r++) {
+        var dy = Math.abs(centerY(it) - rows[r].cy);
+        if (dy < bestDy) { bestDy = dy; bestRow = r; }
+      }
+      if (bestRow < 0 || bestDy > Math.max(rowSpacing * 0.62, 18)) return;
+      // 归到最近的期间列
+      var cx = centerX(it), bestCol = -1, bestDx = Infinity;
+      for (var c = 0; c < header.centers.length; c++) {
+        var dx = Math.abs(cx - header.centers[c]);
+        if (dx < bestDx) { bestDx = dx; bestCol = c; }
+      }
+      if (bestCol < 0 || bestDx > header.spacing * 0.75) return;
+      var cell = rows[bestRow].cells[bestCol];
+      var dup = cell.some(function (t) {
+        return t.text === it.text && Math.abs(centerX(t) - cx) < 6 && Math.abs(centerY(t) - centerY(it)) < 6;
+      });
+      if (!dup) cell.push(it);
+    });
+    rows.forEach(function (row) {
+      row.cells = row.cells.map(function (tokens) {
+        tokens.sort(function (a, b) {
+          var dy = centerY(a) - centerY(b);
+          if (Math.abs(dy) > 7) return dy; // 上下排：同比在上、数值在下
+          return centerX(a) - centerX(b);  // 左右排：同比在左、数值在右
+        });
+        return parseCellTokens(tokens);
+      });
+      row.filledCols = row.cells.filter(function (c) { return c.value !== '' || c.yoy !== ''; }).length;
+    });
+
+    // 主表行：绝大多数期间列有内容（含 --）。表尾注释等不满足，会被截断
+    var need = Math.max(1, Math.ceil(header.periods.length * 0.6));
+    var first = -1, last = -1;
+    rows.forEach(function (row, idx) {
+      if (row.filledCols >= need) { if (first < 0) first = idx; last = idx; }
+    });
+    if (first < 0) return null;
+    // 从首行起连续取行；与上一有效行纵向断开太远就停（避免吃进表下注释/页脚）
+    var kept = [];
+    var prevCy = null;
+    for (var k = first; k <= last; k++) {
+      var row = rows[k];
+      if (prevCy !== null && row.cy - prevCy > rowSpacing * 2.6) break;
+      if (row.filledCols >= need) {
+        kept.push(row);
+        prevCy = row.cy;
+      } else if (prevCy !== null && row.cy - prevCy <= rowSpacing * 1.6) {
+        // 表内分组标题行（无数据）：保留为空行，保持结构
+        kept.push(row);
+        prevCy = row.cy;
+      }
+    }
+    if (!kept.length) return null;
+    return { periods: header.periods, rows: kept, rowSpacing: rowSpacing };
+  }
+
+  /* ---- 数值清洗 ---- */
+
+  var MAGNITUDE = { '万亿': 10000, '亿': 1, '千万': 0.1, '百万': 0.01, '万': 0.0001, '千': 0.00001 };
+
+  function formatNumber(n) {
+    if (!isFinite(n)) return '';
+    var r = Math.round(n * 1e6) / 1e6;
+    var s = String(r);
+    return s;
+  }
+
+  // 原始显示值 -> { value: 纯数字或原文, unit }
+  // 金额量级统一换算到「亿」（万亿×10000、万÷10000），单位列标注亿+币种
+  function cleanValue(raw, currency) {
+    var s = String(raw == null ? '' : raw).trim().replace(/,/g, '').replace(/\s+/g, '');
+    if (MISSING[s]) return { value: '', unit: '' };
+    var m = s.match(/^([+-]?\d+(?:\.\d+)?)(.*)$/);
+    if (!m) return { value: String(raw).trim(), unit: '' }; // 日期、会计准则等原文保留
+    var num = parseFloat(m[1]);
+    var suffix = m[2] || '';
+    // 后缀含数字或斜杠的是日期等文本（如 2026/09/30），不是数值+单位
+    if (/[\d/]/.test(suffix)) return { value: String(raw).trim(), unit: '' };
+    var magKey = null;
+    Object.keys(MAGNITUDE).forEach(function (k) {
+      if (suffix === k || suffix === k + '元') magKey = k;
+    });
+    if (magKey) {
+      return { value: formatNumber(num * MAGNITUDE[magKey]), unit: '亿' + (currency || '') };
+    }
+    if (suffix === '%') return { value: formatNumber(num), unit: '%' };
+    if (suffix === '') return { value: formatNumber(num), unit: '' };
+    return { value: formatNumber(num), unit: suffix };
+  }
+
+  function cleanYoY(raw) {
+    var s = String(raw || '').trim();
+    if (MISSING[s]) return '';
+    var m = s.match(/^([+-]?\d+(?:\.\d+)?)%$/);
+    return m ? formatNumber(parseFloat(m[1])) : '';
+  }
+
+  // 网格 -> 二维表（首行表头：指标 | 单位 | 各期间）
+  function buildMatrix(grid, opts) {
+    opts = opts || {};
+    var matrix = [['指标', '单位'].concat(grid.periods)];
+    grid.rows.forEach(function (row) {
+      var cleaned = row.cells.map(function (c) { return cleanValue(c.value, opts.currency); });
+      var units = {};
+      cleaned.forEach(function (c) { if (c.unit) units[c.unit] = 1; });
+      var unitList = Object.keys(units);
+      var unit = unitList.length === 1 ? unitList[0] : (unitList.length > 1 ? '混合' : '');
+      var values = cleaned.map(function (c, idx) {
+        if (unit === '混合' && c.unit && c.value !== '') {
+          // 一行内单位不一致且无法统一时，保留原始显示，避免数值失真
+          return String(row.cells[idx].value).replace(/,/g, '');
+        }
+        return c.value;
+      });
+      matrix.push([row.label, unit].concat(values));
+      if (opts.includeYoY) {
+        var yoys = row.cells.map(function (c) { return cleanYoY(c.yoy); });
+        if (yoys.some(function (y) { return y !== ''; })) {
+          matrix.push([row.label + '（同比）', '%'].concat(yoys));
+        }
+      }
+    });
+    return matrix;
+  }
+
+  // 转置：期间做行、指标做列（单位并入列名）
+  function transposeMatrix(matrix) {
+    var periods = matrix[0].slice(2);
+    var names = [];
+    var seen = {};
+    for (var r = 1; r < matrix.length; r++) {
+      var name = matrix[r][0] + (matrix[r][1] ? '（' + matrix[r][1] + '）' : '');
+      if (seen[name]) { seen[name]++; name = name + '#' + seen[name]; }
+      else seen[name] = 1;
+      names.push(name);
+    }
+    var out = [['期间'].concat(names)];
+    periods.forEach(function (p, ci) {
+      var row = [p];
+      for (var r = 1; r < matrix.length; r++) row.push(matrix[r][ci + 2] == null ? '' : matrix[r][ci + 2]);
+      out.push(row);
+    });
+    return out;
+  }
+
+  function csvEscape(v) {
+    var s = String(v == null ? '' : v);
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+  function toCSV(matrix) {
+    return '\ufeff' + matrix.map(function (row) { return row.map(csvEscape).join(','); }).join('\r\n') + '\r\n';
+  }
+  function toTSV(matrix) {
+    return matrix.map(function (row) {
+      return row.map(function (v) { return String(v == null ? '' : v).replace(/[\t\r\n]+/g, ' '); }).join('\t');
+    }).join('\n');
+  }
+
+  function sanitizeFilename(s) {
+    return String(s || '').replace(/[\\/:*?"<>|]/g, '-').replace(/\s+/g, '').slice(0, 80);
+  }
+
+  /* ---- K 线数据识别（从页面数据请求响应里通用提取，不写死接口） ---- */
+
+  function toNum(v) {
+    if (typeof v === 'number') return isFinite(v) ? v : null;
+    if (typeof v === 'string') {
+      var s = v.trim().replace(/,/g, '').replace(/%$/, '');
+      if (!/^[+-]?\d+(?:\.\d+)?$/.test(s)) return null;
+      return parseFloat(s);
+    }
+    return null;
+  }
+
+  // 时间值 -> 毫秒时间戳。支持秒/毫秒时间戳、YYYYMMDD、YYYY-MM-DD、YYYY/MM/DD HH:mm
+  function parseTimeValue(v) {
+    if (typeof v === 'number' && isFinite(v)) {
+      if (v >= 10000000 && v <= 99999999) { // YYYYMMDD
+        var y = Math.floor(v / 10000), mo = Math.floor(v / 100) % 100, d = v % 100;
+        if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) return new Date(y, mo - 1, d).getTime();
+        return null;
+      }
+      if (v >= 1e12 && v < 1e14) return v;          // 毫秒
+      if (v >= 1e9 && v < 1e11) return v * 1000;    // 秒
+      return null;
+    }
+    if (typeof v === 'string') {
+      var m = v.trim().match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+      if (m) {
+        return new Date(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0)).getTime();
+      }
+      var n = toNum(v);
+      return n === null ? null : parseTimeValue(n);
+    }
+    return null;
+  }
+
+  var KLINE_FIELDS = {
+    time: ['time', 'timestamp', 'date', 'trade_date', 'kline_time', 'time_key', 'datetime', 't', 'ts'],
+    open: ['open', 'open_price', 'opening_price', 'o'],
+    close: ['close', 'close_price', 'closing_price', 'c'],
+    high: ['high', 'high_price', 'highest_price', 'h'],
+    low: ['low', 'low_price', 'lowest_price', 'l'],
+    volume: ['volume', 'vol', 'trade_volume', 'turnover_volume', 'v'],
+    amount: ['amount', 'turnover', 'turnover_amount', 'trade_amount', 'money'],
+    turnoverRate: ['turnover_rate', 'turnover_ratio', 'turn_rate']
+  };
+
+  function pickField(obj, aliases) {
+    var keys = Object.keys(obj);
+    for (var i = 0; i < aliases.length; i++) {
+      for (var j = 0; j < keys.length; j++) {
+        if (keys[j].toLowerCase() === aliases[i]) return obj[keys[j]];
+      }
+    }
+    return undefined;
+  }
+
+  function normalizeCandleObject(obj) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    var time = parseTimeValue(pickField(obj, KLINE_FIELDS.time));
+    var open = toNum(pickField(obj, KLINE_FIELDS.open));
+    var close = toNum(pickField(obj, KLINE_FIELDS.close));
+    if (time === null || open === null || close === null) return null;
+    var high = toNum(pickField(obj, KLINE_FIELDS.high));
+    var low = toNum(pickField(obj, KLINE_FIELDS.low));
+    return {
+      time: time, open: open, close: close,
+      high: high === null ? Math.max(open, close) : high,
+      low: low === null ? Math.min(open, close) : low,
+      volume: toNum(pickField(obj, KLINE_FIELDS.volume)),
+      amount: toNum(pickField(obj, KLINE_FIELDS.amount)),
+      turnoverRate: toNum(pickField(obj, KLINE_FIELDS.turnoverRate))
+    };
+  }
+
+  // 数组元组形态：[时间, 价格×4, 量, 额, ...]，价格顺序按高/低约束推断
+  function normalizeCandleTuples(arr) {
+    var orders = [
+      { open: 1, close: 2, high: 3, low: 4 }, // 富途常见顺序
+      { open: 1, high: 2, low: 3, close: 4 },
+      { open: 1, high: 2, close: 3, low: 4 }
+    ];
+    var rows = arr.filter(function (r) {
+      return Array.isArray(r) && r.length >= 5 && parseTimeValue(r[0]) !== null &&
+        [1, 2, 3, 4].every(function (i) { return toNum(r[i]) !== null; });
+    });
+    if (rows.length < 4 || rows.length < arr.length * 0.8) return null;
+    var best = null;
+    orders.forEach(function (ord) {
+      var ok = 0;
+      rows.forEach(function (r) {
+        var o = toNum(r[ord.open]), c = toNum(r[ord.close]);
+        var h = toNum(r[ord.high]), l = toNum(r[ord.low]);
+        if (h >= Math.max(o, c) - 1e-9 && l <= Math.min(o, c) + 1e-9 && h >= l) ok++;
+      });
+      if (!best || ok > best.ok) best = { ord: ord, ok: ok };
+    });
+    if (!best || best.ok < rows.length * 0.8) return null;
+    var ord = best.ord;
+    return rows.map(function (r) {
+      return {
+        time: parseTimeValue(r[0]),
+        open: toNum(r[ord.open]), close: toNum(r[ord.close]),
+        high: toNum(r[ord.high]), low: toNum(r[ord.low]),
+        volume: r.length > 5 ? toNum(r[5]) : null,
+        amount: r.length > 6 ? toNum(r[6]) : null,
+        turnoverRate: r.length > 7 ? toNum(r[7]) : null
+      };
+    });
+  }
+
+  // 平行数组形态：{times:[...], opens:[...], closes:[...]}
+  function normalizeParallelArrays(obj) {
+    var cols = {};
+    Object.keys(KLINE_FIELDS).forEach(function (name) {
+      var v = pickField(obj, KLINE_FIELDS[name].concat([name + 's']));
+      if (Array.isArray(v)) cols[name] = v;
+    });
+    if (!cols.time || !cols.open || !cols.close) return null;
+    var n = cols.time.length;
+    if (n < 4 || cols.open.length !== n || cols.close.length !== n) return null;
+    var candles = [];
+    for (var i = 0; i < n; i++) {
+      var time = parseTimeValue(cols.time[i]);
+      var open = toNum(cols.open[i]), close = toNum(cols.close[i]);
+      if (time === null || open === null || close === null) return null;
+      candles.push({
+        time: time, open: open, close: close,
+        high: cols.high ? toNum(cols.high[i]) : Math.max(open, close),
+        low: cols.low ? toNum(cols.low[i]) : Math.min(open, close),
+        volume: cols.volume ? toNum(cols.volume[i]) : null,
+        amount: cols.amount ? toNum(cols.amount[i]) : null,
+        turnoverRate: cols.turnoverRate ? toNum(cols.turnoverRate[i]) : null
+      });
+    }
+    return candles;
+  }
+
+  function inferKlinePeriod(candles) {
+    if (candles.length < 2) return 'K线';
+    var diffs = [];
+    for (var i = 1; i < candles.length; i++) diffs.push((candles[i].time - candles[i - 1].time) / 86400000);
+    var d = median(diffs.filter(function (x) { return x > 0; }));
+    if (d < 0.9) return '分时';
+    if (d < 2) return '日K';
+    if (d >= 5 && d <= 9) return '周K';
+    if (d >= 25 && d <= 35) return '月K';
+    if (d >= 80 && d <= 100) return '季K';
+    if (d >= 350 && d <= 380) return '年K';
+    return 'K线';
+  }
+
+  function finalizeCandles(candles) {
+    var byTime = {};
+    candles.forEach(function (c) { byTime[c.time] = c; });
+    var sorted = Object.keys(byTime).map(function (k) { return byTime[k]; })
+      .sort(function (a, b) { return a.time - b.time; });
+    if (sorted.length < 4) return null;
+    return { period: inferKlinePeriod(sorted), candles: sorted };
+  }
+
+  // 递归扫描任意 JSON，找出其中的 K 线数据集
+  function extractKlineDatasets(json) {
+    var found = [];
+    var budget = { nodes: 30000 };
+    function walk(node, depth) {
+      if (!node || typeof node !== 'object' || depth > 7 || budget.nodes-- <= 0) return;
+      if (Array.isArray(node)) {
+        if (node.length >= 4) {
+          var sample = node.slice(0, 8).map(normalizeCandleObject);
+          var okCount = sample.filter(Boolean).length;
+          if (okCount >= Math.min(4, sample.length) && okCount >= sample.length * 0.8) {
+            var ds = finalizeCandles(node.map(normalizeCandleObject).filter(Boolean));
+            if (ds) { found.push(ds); return; }
+          }
+          var tuples = normalizeCandleTuples(node);
+          if (tuples) {
+            var ds2 = finalizeCandles(tuples);
+            if (ds2) { found.push(ds2); return; }
+          }
+        }
+        node.forEach(function (item) { walk(item, depth + 1); });
+        return;
+      }
+      var parallel = normalizeParallelArrays(node);
+      if (parallel) {
+        var ds3 = finalizeCandles(parallel);
+        if (ds3) { found.push(ds3); return; }
+      }
+      Object.keys(node).forEach(function (k) { walk(node[k], depth + 1); });
+    }
+    walk(json, 0);
+    return found;
+  }
+
+  // 季度起始时间 -> 财报期间名（与财务表期间列对齐：Q1/H1/Q9/FY 为累计口径命名）
+  function fiscalPeriodLabel(timeMs) {
+    var d = new Date(timeMs);
+    var m = d.getMonth() + 1;
+    var suffix = m <= 3 ? 'Q1' : m <= 6 ? 'H1' : m <= 9 ? 'Q9' : 'FY';
+    return d.getFullYear() + '/' + suffix;
+  }
+
+  function formatCandleTime(timeMs, period) {
+    var d = new Date(timeMs);
+    var base = d.getFullYear() + '-' +
+      String(d.getMonth() + 1).padStart(2, '0') + '-' +
+      String(d.getDate()).padStart(2, '0');
+    if (period === '分时') {
+      base += ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    }
+    return base;
+  }
+
+  function klineToMatrix(dataset) {
+    var withFiscal = dataset.period === '季K' || dataset.period === '年K';
+    var header = ['时间'];
+    if (withFiscal) header.push('财报期间');
+    header = header.concat(['开盘价', '收盘价', '最高价', '最低价', '成交量', '成交额', '换手率%']);
+    var matrix = [header];
+    dataset.candles.forEach(function (c) {
+      var row = [formatCandleTime(c.time, dataset.period)];
+      if (withFiscal) row.push(fiscalPeriodLabel(c.time));
+      row.push(
+        formatNumber(c.open), formatNumber(c.close),
+        formatNumber(c.high), formatNumber(c.low),
+        c.volume === null ? '' : formatNumber(c.volume),
+        c.amount === null ? '' : formatNumber(c.amount),
+        c.turnoverRate === null ? '' : formatNumber(c.turnoverRate)
+      );
+      matrix.push(row);
+    });
+    return matrix;
+  }
+
+  var core = {
+    PERIOD_RE: PERIOD_RE,
+    findPeriodHeader: findPeriodHeader,
+    buildGrid: buildGrid,
+    parseCellTokens: parseCellTokens,
+    cleanValue: cleanValue,
+    cleanYoY: cleanYoY,
+    buildMatrix: buildMatrix,
+    transposeMatrix: transposeMatrix,
+    toCSV: toCSV,
+    toTSV: toTSV,
+    sanitizeFilename: sanitizeFilename,
+    parseTimeValue: parseTimeValue,
+    extractKlineDatasets: extractKlineDatasets,
+    inferKlinePeriod: inferKlinePeriod,
+    fiscalPeriodLabel: fiscalPeriodLabel,
+    klineToMatrix: klineToMatrix
+  };
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = core;
+    return;
+  }
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  window.__FUTU_EXPORTER__ = core;
+
+  /* ================= 页面适配层 ================= */
+
+  var PANEL_ID = 'futu-exporter-panel';
+
+  /* ---- K 线请求捕获：挂钩 fetch/XHR，识别响应中的 K 线数据集 ---- */
+  var capturedKline = {};   // period -> {period, candles, urlPath}
+  var seenJsonUrls = [];    // 诊断用：只记路径与参数名，不记参数值
+
+  function redactUrl(url) {
+    try {
+      var u = new URL(url, location.href);
+      var names = [];
+      u.searchParams.forEach(function (_, k) { if (names.indexOf(k) < 0) names.push(k); });
+      return u.pathname + (names.length ? '?' + names.join('&') : '');
+    } catch (e) {
+      return String(url).split('?')[0];
+    }
+  }
+
+  function ingestResponseText(url, text) {
+    if (!text || text.length > 8000000) return;
+    var trimmed = text.trim();
+    if (trimmed[0] !== '{' && trimmed[0] !== '[') {
+      var jsonp = trimmed.match(/^[A-Za-z_$][\w$]*\((.*)\)\s*;?$/s);
+      if (!jsonp) return;
+      trimmed = jsonp[1];
+    }
+    var json;
+    try { json = JSON.parse(trimmed); } catch (e) { return; }
+    var path = redactUrl(url);
+    if (seenJsonUrls.indexOf(path) < 0 && seenJsonUrls.length < 60) seenJsonUrls.push(path);
+    var datasets;
+    try { datasets = extractKlineDatasets(json); } catch (e) { return; }
+    var changed = false;
+    datasets.forEach(function (ds) {
+      var prev = capturedKline[ds.period];
+      if (!prev || ds.candles.length >= prev.candles.length) {
+        capturedKline[ds.period] = { period: ds.period, candles: ds.candles, urlPath: path };
+        changed = true;
+      }
+    });
+    if (changed) {
+      var panel = document.getElementById(PANEL_ID);
+      if (panel) refreshKlineSection(panel);
+    }
+  }
+
+  var networkHooked = false;
+  function hookNetwork() {
+    if (networkHooked) return;
+    networkHooked = true;
+    if (window.fetch) {
+      var origFetch = window.fetch;
+      window.fetch = function () {
+        var input = arguments[0];
+        var url = typeof input === 'string' ? input : (input && input.url) || '';
+        var promise = origFetch.apply(this, arguments);
+        promise.then(function (resp) {
+          try {
+            resp.clone().text().then(function (text) { ingestResponseText(url, text); }, function () {});
+          } catch (e) { /* 忽略捕获失败，不影响页面 */ }
+        }, function () {});
+        return promise;
+      };
+    }
+    if (window.XMLHttpRequest) {
+      var origOpen = XMLHttpRequest.prototype.open;
+      var origSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function (method, url) {
+        this.__futuExporterUrl = url;
+        return origOpen.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.send = function () {
+        var xhr = this;
+        xhr.addEventListener('load', function () {
+          try {
+            if (!xhr.responseType || xhr.responseType === 'text') {
+              ingestResponseText(xhr.__futuExporterUrl || '', xhr.responseText);
+            } else if (xhr.responseType === 'json' && xhr.response) {
+              ingestResponseText(xhr.__futuExporterUrl || '', JSON.stringify(xhr.response));
+            }
+          } catch (e) { /* 忽略捕获失败，不影响页面 */ }
+        });
+        return origSend.apply(this, arguments);
+      };
+    }
+  }
+
+  function collectLeaves() {
+    var panel = document.getElementById(PANEL_ID);
+    var els = document.body ? document.body.querySelectorAll('*') : [];
+    var leaves = [];
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (panel && panel.contains(el)) continue;
+      // 叶子：无子元素，或子元素只有 <br>
+      var leaf = true;
+      for (var j = 0; j < el.children.length; j++) {
+        if (el.children[j].tagName !== 'BR') { leaf = false; break; }
+      }
+      if (!leaf) continue;
+      var text = (el.textContent || '').trim().replace(/\s+/g, ' ');
+      if (!text) continue;
+      var rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      var style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      leaves.push({
+        text: text,
+        left: rect.left + window.scrollX,
+        right: rect.right + window.scrollX,
+        top: rect.top + window.scrollY,
+        bottom: rect.bottom + window.scrollY
+      });
+    }
+    return leaves;
+  }
+
+  function detectCurrency(leaves) {
+    for (var i = 0; i < leaves.length; i++) {
+      var m = leaves[i].text.match(/币种[:：]?\s*([A-Za-z]{3}|人民币|港币|港元|美元|日元|欧元)/);
+      if (m) return m[1];
+    }
+    // 「币种：」与币种代码是两个片段时，看同排右侧相邻片段
+    for (var k = 0; k < leaves.length; k++) {
+      if (leaves[k].text.indexOf('币种') < 0) continue;
+      var cy = centerY(leaves[k]);
+      var right = leaves.filter(function (it) {
+        return Math.abs(centerY(it) - cy) <= 8 && it.left >= leaves[k].right - 2 && /^[A-Za-z]{3}$/.test(it.text);
+      }).sort(function (a, b) { return a.left - b.left; });
+      if (right.length) return right[0].text;
+    }
+    return '';
+  }
+
+  function detectMeta(leaves, header) {
+    var meta = { code: '', name: '', report: '', caliber: '' };
+    var h1s = document.querySelectorAll('h1');
+    for (var i = 0; i < h1s.length; i++) {
+      var t = (h1s[i].textContent || '').trim().replace(/\s+/g, ' ');
+      var m = t.match(/^(.+?)\s*\(([0-9A-Za-z.]+)\)\s*(.+)$/);
+      if (m) { meta.name = m[1]; meta.code = m[2]; meta.report = m[3]; break; }
+    }
+    if (!meta.code) {
+      var um = location.pathname.match(/\/stock\/([^/]+)/);
+      if (um) meta.code = um[1];
+    }
+    if (!meta.report) {
+      var seg = location.pathname.split('/').pop() || '';
+      meta.report = seg.replace(/^financials-?/, '') || '财务表格';
+    }
+    // 口径：表头上方最近的「累计季报·全部 / 年报 / TTM」之类片段
+    if (header) {
+      var cands = leaves.filter(function (it) {
+        return centerY(it) < header.headerCy &&
+          /^(累计季报|单季报|累计|单季|年报|季报|TTM|全部)(·.+)?$/.test(it.text);
+      }).sort(function (a, b) { return centerY(b) - centerY(a); });
+      if (cands.length) meta.caliber = cands[0].text;
+    }
+    return meta;
+  }
+
+  // 原生 <table> 兜底（主营构成等非期间表）
+  function parseNativeTable() {
+    var tables = document.querySelectorAll('table');
+    var best = null;
+    for (var i = 0; i < tables.length; i++) {
+      var trs = tables[i].querySelectorAll('tr');
+      if (trs.length < 3) continue;
+      var matrix = [];
+      var maxCols = 0;
+      for (var r = 0; r < trs.length; r++) {
+        var cells = trs[r].querySelectorAll('th,td');
+        var row = [];
+        for (var c = 0; c < cells.length; c++) {
+          row.push((cells[c].textContent || '').trim().replace(/\s+/g, ' '));
+        }
+        if (row.length) { matrix.push(row); if (row.length > maxCols) maxCols = row.length; }
+      }
+      if (maxCols >= 3 && (!best || matrix.length > best.length)) best = matrix;
+    }
+    return best;
+  }
+
+  function parsePage() {
+    var leaves = collectLeaves();
+    var header = findPeriodHeader(leaves);
+    var currency = detectCurrency(leaves);
+    var meta = detectMeta(leaves, header);
+    var grid = header ? buildGrid(leaves, header) : null;
+    return { leaves: leaves, header: header, currency: currency, meta: meta, grid: grid };
+  }
+
+  function currentMatrix(includeYoY, transpose) {
+    var parsed = parsePage();
+    var matrix = null;
+    var kind = '';
+    if (parsed.grid) {
+      matrix = buildMatrix(parsed.grid, { includeYoY: includeYoY, currency: parsed.currency });
+      kind = 'financial';
+    } else {
+      matrix = parseNativeTable();
+      kind = matrix ? 'native' : '';
+    }
+    if (!matrix) return { parsed: parsed, matrix: null, kind: '' };
+    if (transpose && kind === 'financial') matrix = transposeMatrix(matrix);
+    return { parsed: parsed, matrix: matrix, kind: kind };
+  }
+
+  function buildFilename(meta, transpose) {
+    var d = new Date();
+    var ymd = d.getFullYear() +
+      String(d.getMonth() + 1).padStart(2, '0') +
+      String(d.getDate()).padStart(2, '0');
+    var parts = [meta.code, meta.name, meta.report, meta.caliber, transpose ? '转置' : '', ymd]
+      .filter(Boolean).map(sanitizeFilename);
+    return parts.join('-') + '.csv';
+  }
+
+  function downloadCSV(matrix, filename) {
+    var blob = new Blob([toCSV(matrix)], { type: 'text/csv;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 3000);
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise(function (resolve, reject) {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy') ? resolve() : reject(new Error('copy failed'));
+      } catch (e) { reject(e); }
+      ta.remove();
+    });
+  }
+
+  /* ================= 面板 UI ================= */
+
+  function setStatus(panel, msg) {
+    var el = panel.querySelector('[data-role="status"]');
+    if (el) el.textContent = msg;
+  }
+
+  function refreshStatus(panel) {
+    try {
+      var parsed = parsePage();
+      if (parsed.grid) {
+        setStatus(panel, '已检测：' + parsed.grid.rows.length + ' 行 × ' +
+          parsed.grid.periods.length + ' 期' +
+          (parsed.meta.caliber ? '（' + parsed.meta.caliber + '）' : ''));
+      } else if (parseNativeTable()) {
+        setStatus(panel, '已检测到表格（通用模式）');
+      } else {
+        setStatus(panel, '未检测到财务表格');
+      }
+    } catch (e) {
+      setStatus(panel, '检测出错：' + e.message);
+    }
+  }
+
+  var KLINE_PERIOD_ORDER = ['季K', '月K', '年K', '周K', '日K', '分时', 'K线'];
+  function refreshKlineSection(panel) {
+    var statusEl = panel.querySelector('[data-role="kstatus"]');
+    var select = panel.querySelector('[data-role="kperiod"]');
+    if (!statusEl || !select) return;
+    var periods = Object.keys(capturedKline).sort(function (a, b) {
+      return KLINE_PERIOD_ORDER.indexOf(a) - KLINE_PERIOD_ORDER.indexOf(b);
+    });
+    if (!periods.length) {
+      statusEl.textContent = '尚未捕获（切到季K/月K等周期后自动捕获）';
+      select.innerHTML = '';
+      return;
+    }
+    statusEl.textContent = '已捕获：' + periods.map(function (p) {
+      return p + ' ' + capturedKline[p].candles.length + '根';
+    }).join('、');
+    var current = select.value;
+    select.innerHTML = periods.map(function (p) {
+      return '<option value="' + p + '">' + p + '</option>';
+    }).join('');
+    select.value = periods.indexOf(current) >= 0 ? current : periods[0];
+  }
+
+  function lightMeta() {
+    var meta = { code: '', name: '' };
+    var um = location.pathname.match(/\/stock\/([^/-]+)/);
+    if (um) meta.code = um[1];
+    var tm = document.title.match(/^(.+?)\s*\(([0-9A-Za-z.]+)\)/);
+    if (tm) { meta.name = tm[1]; if (!meta.code) meta.code = tm[2]; }
+    return meta;
+  }
+
+  function ensurePanel() {
+    if (!document.body) return;
+    if (document.getElementById(PANEL_ID)) return;
+    var panel = document.createElement('div');
+    panel.id = PANEL_ID;
+    panel.style.cssText = [
+      'position:fixed', 'right:16px', 'bottom:16px', 'z-index:2147483647',
+      'background:#fff', 'color:#222', 'border:1px solid #ddd', 'border-radius:10px',
+      'box-shadow:0 4px 20px rgba(0,0,0,.15)', 'padding:10px 12px',
+      'font:13px/1.5 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif',
+      'width:208px'
+    ].join(';');
+    panel.innerHTML =
+      '<div style="font-weight:600;margin-bottom:2px">财务表格导出</div>' +
+      '<div data-role="status" style="color:#888;font-size:12px;margin-bottom:8px">检测中…</div>' +
+      '<label style="display:block;cursor:pointer"><input type="checkbox" data-role="yoy"> 包含同比（单独成行）</label>' +
+      '<label style="display:block;cursor:pointer;margin-bottom:8px"><input type="checkbox" data-role="transpose"> 转置（期间做行）</label>' +
+      '<div style="display:flex;gap:6px">' +
+      '<button data-role="csv" style="flex:1;padding:6px 0;border:0;border-radius:6px;background:#ff6a00;color:#fff;cursor:pointer">下载 CSV</button>' +
+      '<button data-role="tsv" style="flex:1;padding:6px 0;border:1px solid #ddd;border-radius:6px;background:#fff;cursor:pointer">复制 TSV</button>' +
+      '</div>' +
+      '<div style="border-top:1px solid #eee;margin-top:10px;padding-top:8px">' +
+      '<div style="font-weight:600;margin-bottom:2px">K线导出</div>' +
+      '<div data-role="kstatus" style="color:#888;font-size:12px;margin-bottom:6px">尚未捕获（切到季K/月K等周期后自动捕获）</div>' +
+      '<div style="display:flex;gap:6px">' +
+      '<select data-role="kperiod" style="flex:1;padding:5px;border:1px solid #ddd;border-radius:6px;background:#fff"></select>' +
+      '<button data-role="kcsv" style="flex:1;padding:6px 0;border:0;border-radius:6px;background:#ff6a00;color:#fff;cursor:pointer">导出 K线 CSV</button>' +
+      '</div></div>' +
+      '<button data-role="diag" style="margin-top:6px;padding:0;border:0;background:none;color:#999;font-size:12px;cursor:pointer">复制诊断信息</button>';
+    document.body.appendChild(panel);
+
+    function opts() {
+      return {
+        includeYoY: panel.querySelector('[data-role="yoy"]').checked,
+        transpose: panel.querySelector('[data-role="transpose"]').checked
+      };
+    }
+    panel.querySelector('[data-role="csv"]').addEventListener('click', function () {
+      var o = opts();
+      var res = currentMatrix(o.includeYoY, o.transpose);
+      if (!res.matrix) { setStatus(panel, '未检测到可导出的表格'); return; }
+      var filename = buildFilename(res.parsed.meta, o.transpose);
+      downloadCSV(res.matrix, filename);
+      setStatus(panel, '已导出 ' + (res.matrix.length - 1) + ' 行：' + filename);
+    });
+    panel.querySelector('[data-role="tsv"]').addEventListener('click', function () {
+      var o = opts();
+      var res = currentMatrix(o.includeYoY, o.transpose);
+      if (!res.matrix) { setStatus(panel, '未检测到可导出的表格'); return; }
+      copyText(toTSV(res.matrix)).then(function () {
+        setStatus(panel, '已复制 ' + (res.matrix.length - 1) + ' 行，可粘贴到飞书表格');
+      }, function () {
+        setStatus(panel, '复制失败，请改用下载 CSV');
+      });
+    });
+    panel.querySelector('[data-role="kcsv"]').addEventListener('click', function () {
+      var period = panel.querySelector('[data-role="kperiod"]').value;
+      var dataset = capturedKline[period];
+      if (!dataset) {
+        panel.querySelector('[data-role="kstatus"]').textContent =
+          '尚未捕获到K线数据：请先在页面上切到季K等周期，再点导出';
+        return;
+      }
+      var meta = lightMeta();
+      var d = new Date();
+      var ymd = d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') +
+        String(d.getDate()).padStart(2, '0');
+      var filename = [meta.code, meta.name, period, ymd].filter(Boolean)
+        .map(sanitizeFilename).join('-') + '.csv';
+      downloadCSV(klineToMatrix(dataset), filename);
+      panel.querySelector('[data-role="kstatus"]').textContent =
+        '已导出 ' + dataset.candles.length + ' 根' + period + '：' + filename;
+    });
+    panel.querySelector('[data-role="diag"]').addEventListener('click', function () {
+      var parsed = parsePage();
+      var info = {
+        url: location.href,
+        leaves: parsed.leaves.length,
+        currency: parsed.currency,
+        meta: parsed.meta,
+        periods: parsed.header ? parsed.header.periods : null,
+        rows: parsed.grid ? parsed.grid.rows.length : null,
+        firstLabels: parsed.grid ? parsed.grid.rows.slice(0, 5).map(function (r) { return r.label; }) : null,
+        firstRowCells: parsed.grid ? parsed.grid.rows[0].cells.slice(0, 3) : null,
+        klineCaptured: Object.keys(capturedKline).map(function (p) {
+          return { period: p, candles: capturedKline[p].candles.length, urlPath: capturedKline[p].urlPath };
+        }),
+        jsonUrlPaths: seenJsonUrls
+      };
+      copyText(JSON.stringify(info, null, 2)).then(function () {
+        setStatus(panel, '诊断信息已复制');
+      });
+    });
+    refreshStatus(panel);
+    refreshKlineSection(panel);
+  }
+
+  var refreshTimer = null;
+  function scheduleRefresh() {
+    ensurePanel();
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(function () {
+      var panel = document.getElementById(PANEL_ID);
+      if (panel) refreshStatus(panel);
+    }, 800);
+  }
+
+  // document-start 先挂钩网络请求，捕获 K 线数据；面板等 DOM 就绪后再建
+  hookNetwork();
+  // 单页应用切换报表/口径时页面不刷新，靠 DOM 变化重新检测、面板被清掉时自动恢复。
+  // 但行情页报价等区域会频繁变动，全量重新检测（遍历全部叶子元素）很贵，
+  // 所以只在变动涉及财务表特征文本、面板被清掉或 URL 变化时才重新检测。
+  var TABLE_HINT_RE = /\d{4}\/(FY|Q[1-9]|H[12])|币种|资产负债表|利润表|现金流量表|财务指标|累计季报|单季报|年报|TTM|实时股价|季K|月K|年K/;
+  var lastUrl = location.href;
+  function mutationTouchesTable(mutations) {
+    for (var i = 0; i < mutations.length; i++) {
+      var nodes = [];
+      mutations[i].addedNodes.forEach(function (n) { nodes.push(n); });
+      mutations[i].removedNodes.forEach(function (n) { nodes.push(n); });
+      for (var j = 0; j < nodes.length; j++) {
+        var t = nodes[j].textContent || '';
+        if (t && TABLE_HINT_RE.test(t)) return true;
+      }
+    }
+    return false;
+  }
+  var observer = new MutationObserver(function (mutations) {
+    var panel = document.getElementById(PANEL_ID);
+    if (!panel) { scheduleRefresh(); return; }
+    var onlyPanel = mutations.every(function (m) { return panel.contains(m.target); });
+    if (onlyPanel) return;
+    if (location.href !== lastUrl) { lastUrl = location.href; scheduleRefresh(); return; }
+    if (mutationTouchesTable(mutations)) scheduleRefresh();
+  });
+  var domInited = false;
+  function initDom() {
+    if (domInited || !document.body) return;
+    domInited = true;
+    ensurePanel();
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+  if (document.body) initDom();
+  else document.addEventListener('DOMContentLoaded', initDom);
+  window.addEventListener('popstate', scheduleRefresh);
+})();

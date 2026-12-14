@@ -1,0 +1,224 @@
+// 用实测的富途页面结构（div 网格、同比+数值双片段、万亿/亿混排、-- 缺失、表尾元信息行）
+// 构造合成叶子元素，验证油猴脚本核心逻辑。运行：node test-exporter.js
+'use strict';
+const assert = require('assert');
+const core = require('./futunn-financial-exporter.user.js');
+
+const PERIODS = ['2026/Q9', '2026/H1', '2026/Q1', '2025/FY', '2025/Q9', '2025/H1', '2025/Q1',
+  '2024/FY', '2024/Q9', '2024/H1', '2024/Q1', '2023/FY', '2023/Q9', '2023/H1', '2023/Q1',
+  '2022/FY', '2022/Q9', '2022/H1', '2022/Q1', '2021/FY'];
+
+// 前 5 期为 2026-12-14 实测原文，其余期填充同格式数据
+const ROWS = [
+  ['资产合计', [['+13.19%', '2.35万亿'], ['+7.26%', '2.16万亿'], ['+6.94%', '2.05万亿'], ['+14.49%', '2.04万亿'], ['+20.30%', '2.07万亿']]],
+  ['流动资产合计', [['+21.64%', '7081.44亿'], ['+21.62%', '6634.24亿'], ['+21.32%', '6469.36亿'], ['+20.01%', '5954.60亿'], ['+11.06%', '5821.53亿']]],
+  ['现金及等价物', [['+44.84%', '2317.17亿'], ['+13.66%', '2069.30亿'], ['+6.10%', '2177.70亿'], ['+6.43%', '1410.41亿'], ['+9.98%', '1599.82亿']]],
+  ['流动资产特殊项目', [['--', '--'], ['--', '--'], ['--', '--'], ['--', '--'], ['--', '--']]],
+  ['-其他储备', [['-89.63%', '164.55亿'], ['-96.04%', '58.93亿'], ['-90.48%', '76.40亿'], ['+92.01%', '904.94亿'], ['+651.76%', '1587.19亿']]],
+  ['股东权益合计', [['+2.97%', '1.30万亿'], ['+1.63%', '1.22万亿'], ['+7.90%', '1.21万亿'], ['+17.76%', '1.24万亿'], ['+28.56%', '1.26万亿']]],
+];
+const META_ROWS = [
+  ['截止日期', ['2026/09/30', '2026/06/30', '2026/03/31', '2025/12/31', '2025/09/30']],
+  ['会计准则', ['国际会计准则', '国际会计准则', '国际会计准则', '国际会计准则', '国际会计准则']],
+  ['审计意见', ['--', '--', '--', '无保留意见', '--']],
+];
+
+function leaf(text, cx, cy, w) {
+  w = w || Math.max(30, text.length * 13);
+  return { text, left: cx - w / 2, right: cx + w / 2, top: cy - 9, bottom: cy + 9 };
+}
+
+// layout: 'side' 同比与数值左右排；'stacked' 上下排；'noyoy' 关闭显示同比
+function buildLeaves(layout) {
+  const leaves = [];
+  const colX = PERIODS.map((_, i) => 460 + i * 150);
+  // 上方图表轴上的期间文本（干扰项，数量少，不应被选为表头）
+  ['2025/Q1', '2025/H1', '2025/Q9', '2025/FY'].forEach((p, i) => leaves.push(leaf(p, 300 + i * 120, 70)));
+  leaves.push(leaf('累计季报·全部', 180, 150, 120));
+  leaves.push(leaf('显示同比', 300, 150, 70));
+  // 表头
+  leaves.push({ text: '币种： CNY', left: 110, right: 210, top: 191, bottom: 209 });
+  PERIODS.forEach((p, i) => leaves.push(leaf(p, colX[i], 200)));
+  // 数据行
+  ROWS.forEach(([label, cells], r) => {
+    const cy = 244 + r * 40;
+    leaves.push({ text: label, left: 110, right: 110 + label.length * 14, top: cy - 9, bottom: cy + 9 });
+    PERIODS.forEach((_, c) => {
+      const [yoy, val] = cells[c] || ['+1.00%', '100.00亿'];
+      if (layout === 'stacked') {
+        leaves.push(leaf(yoy, colX[c] + 25, cy - 10));
+        leaves.push(leaf(val, colX[c] + 25, cy + 10));
+      } else if (layout === 'noyoy') {
+        leaves.push(leaf(val, colX[c] + 30, cy));
+      } else {
+        leaves.push(leaf(yoy, colX[c] - 38, cy));
+        leaves.push(leaf(val, colX[c] + 38, cy));
+      }
+    });
+  });
+  // 表尾元信息行（每格单片段）
+  META_ROWS.forEach(([label, cells], r) => {
+    const cy = 244 + (ROWS.length + r) * 40;
+    leaves.push({ text: label, left: 110, right: 110 + label.length * 14, top: cy - 9, bottom: cy + 9 });
+    PERIODS.forEach((_, c) => leaves.push(leaf(cells[c] || cells[cells.length - 1], colX[c] + 30, cy)));
+  });
+  // 表下注释与页脚（不应被吃进表格）
+  const noteY = 244 + (ROWS.length + META_ROWS.length) * 40 + 30;
+  leaves.push({ text: 'FY：Financial Year 年度报告，相当于上市公司向SEC披露的10-K文件。', left: 110, right: 700, top: noteY, bottom: noteY + 18 });
+  leaves.push(leaf('关于我们', 150, noteY + 60));
+  leaves.push(leaf('投资者关系', 260, noteY + 60));
+  return leaves;
+}
+
+for (const layout of ['side', 'stacked', 'noyoy']) {
+  const leaves = buildLeaves(layout);
+  const header = core.findPeriodHeader(leaves);
+  assert(header, layout + ': 应找到表头');
+  assert.strictEqual(header.periods.length, 20, layout + ': 20 个期间');
+  assert.strictEqual(header.periods[0], '2026/Q9');
+  assert.strictEqual(header.periods[19], '2021/FY');
+
+  const grid = core.buildGrid(leaves, header);
+  assert(grid, layout + ': 应构建网格');
+  assert.strictEqual(grid.rows.length, ROWS.length + META_ROWS.length,
+    layout + ': 行数应为 ' + (ROWS.length + META_ROWS.length) + '，实际 ' + grid.rows.length +
+    ' 标签=' + grid.rows.map(r => r.label).join(','));
+  assert.strictEqual(grid.rows[0].label, '资产合计');
+  assert.strictEqual(grid.rows[4].label, '-其他储备', '指标名前导负号保留');
+  assert.strictEqual(grid.rows[grid.rows.length - 1].label, '审计意见', '注释/页脚未混入');
+
+  const matrix = core.buildMatrix(grid, { currency: 'CNY', includeYoY: false });
+  assert.deepStrictEqual(matrix[0].slice(0, 4), ['指标', '单位', '2026/Q9', '2026/H1']);
+  assert.strictEqual(matrix[1][0], '资产合计');
+  assert.strictEqual(matrix[1][1], '亿CNY');
+  assert.strictEqual(matrix[1][2], '23500', layout + ': 2.35万亿 -> 23500亿');
+  assert.strictEqual(matrix[1][3], '21600');
+  assert.strictEqual(matrix[2][2], '7081.44', layout + ': 亿保持原值');
+  assert.strictEqual(matrix[4][2], '', layout + ': -- 导出为空');
+  assert.strictEqual(matrix[5][2], '164.55');
+  const dateRow = matrix.find(r => r[0] === '截止日期');
+  assert.strictEqual(dateRow[2], '2026/09/30', '截止日期原文保留');
+  assert.strictEqual(dateRow[1], '');
+  const auditRow = matrix.find(r => r[0] === '审计意见');
+  assert.strictEqual(auditRow[2], '', '审计意见 -- 为空');
+  assert.strictEqual(auditRow[5], '无保留意见');
+
+  if (layout !== 'noyoy') {
+    const withYoY = core.buildMatrix(grid, { currency: 'CNY', includeYoY: true });
+    const yoyRow = withYoY.find(r => r[0] === '资产合计（同比）');
+    assert(yoyRow, '应有同比行');
+    assert.strictEqual(yoyRow[1], '%');
+    assert.strictEqual(yoyRow[2], '13.19');
+    assert.strictEqual(yoyRow[3], '7.26');
+    assert(!withYoY.find(r => r[0] === '截止日期（同比）'), '元信息行不生成同比行');
+  }
+
+  const transposed = core.transposeMatrix(matrix);
+  assert.strictEqual(transposed.length, 21, '转置后 1 表头 + 20 期');
+  assert.strictEqual(transposed[0][0], '期间');
+  assert.strictEqual(transposed[0][1], '资产合计（亿CNY）');
+  assert.strictEqual(transposed[1][0], '2026/Q9');
+  assert.strictEqual(transposed[1][1], '23500');
+
+  const csv = core.toCSV(matrix);
+  assert(csv.charCodeAt(0) === 0xfeff, 'CSV 带 BOM');
+  assert(csv.includes('资产合计,亿CNY,23500,21600'), 'CSV 首行数据正确');
+  const tsv = core.toTSV(matrix);
+  assert(tsv.split('\n')[1].split('\t')[2] === '23500', 'TSV 可粘贴飞书');
+  console.log(layout + ': OK（' + grid.rows.length + ' 行 × ' + header.periods.length + ' 期）');
+}
+
+// 数值清洗单元测试
+assert.deepStrictEqual(core.cleanValue('2.35万亿', 'CNY'), { value: '23500', unit: '亿CNY' });
+assert.deepStrictEqual(core.cleanValue('7081.44亿', 'CNY'), { value: '7081.44', unit: '亿CNY' });
+assert.deepStrictEqual(core.cleanValue('-69.55亿', 'CNY'), { value: '-69.55', unit: '亿CNY' });
+assert.deepStrictEqual(core.cleanValue('3.5万', 'HKD'), { value: '0.00035', unit: '亿HKD' });
+assert.deepStrictEqual(core.cleanValue('12.30%', 'CNY'), { value: '12.3', unit: '%' });
+assert.deepStrictEqual(core.cleanValue('--', 'CNY'), { value: '', unit: '' });
+assert.deepStrictEqual(core.cleanValue('1,234.56亿', 'CNY'), { value: '1234.56', unit: '亿CNY' });
+assert.deepStrictEqual(core.cleanValue('2026/09/30', 'CNY'), { value: '2026/09/30', unit: '' });
+assert.strictEqual(core.cleanYoY('+13.19%'), '13.19');
+assert.strictEqual(core.cleanYoY('--'), '');
+assert.strictEqual(core.toCSV([['a,b', 'x"y']]).slice(1).trim(), '"a,b","x""y"');
+assert.strictEqual(core.sanitizeFilename('00700/腾讯:控股'), '00700-腾讯-控股');
+
+// 数值/单位被拆成独立片段时也要能拼回去
+assert.deepStrictEqual(
+  core.parseCellTokens([{ text: '+13.19' }, { text: '%' }, { text: '2.35' }, { text: '万亿' }]),
+  { yoy: '+13.19%', value: '2.35万亿' });
+assert.deepStrictEqual(
+  core.parseCellTokens([{ text: '--' }, { text: '--' }]),
+  { yoy: '--', value: '--' });
+assert.deepStrictEqual(
+  core.parseCellTokens([{ text: '7081.44亿' }]),
+  { yoy: '', value: '7081.44亿' });
+
+// ---- K 线数据识别 ----
+// 形态一：对象数组（富途常见字段名），嵌套在 data.list 里，季K
+const quarterCandles = [
+  ['2025-07-01', 504.7, 657.7, 677.7, 497.3],
+  ['2025-10-01', 662.2, 593.7, 677.5, 578.5],
+  ['2026-01-01', 595.2, 478.7, 633.7, 470.7],
+  ['2026-04-01', 498.7, 429.8, 521.2, 411.0],
+  ['2026-07-01', 442.6, 431.0, 497.8, 419.0],
+  ['2026-10-01', 422.0, 351.2, 431.2, 333.0],
+];
+const objJson = {
+  code: 0,
+  data: {
+    list: quarterCandles.map(([t, o, c, h, l]) => ({
+      time_key: t, open_price: o, close_price: c, high_price: h, low_price: l,
+      volume: 1700000000, turnover: 90000000000, turnover_rate: 18.5,
+    })),
+  },
+};
+let datasets = core.extractKlineDatasets(objJson);
+assert.strictEqual(datasets.length, 1, '对象数组应识别出 1 个数据集');
+assert.strictEqual(datasets[0].period, '季K');
+assert.strictEqual(datasets[0].candles.length, 6);
+assert.strictEqual(datasets[0].candles[4].close, 431.0);
+let kMatrix = core.klineToMatrix(datasets[0]);
+assert.deepStrictEqual(kMatrix[0], ['时间', '财报期间', '开盘价', '收盘价', '最高价', '最低价', '成交量', '成交额', '换手率%']);
+assert.strictEqual(kMatrix[5][0], '2026-07-01');
+assert.strictEqual(kMatrix[5][1], '2026/Q9', '三季度季K 对齐财报 2026/Q9');
+assert.strictEqual(kMatrix[5][3], '431');
+assert.strictEqual(kMatrix[2][1], '2025/FY', '四季度季K 对齐财报 FY');
+
+// 形态二：数组元组 [时间戳秒, 开, 收, 高, 低, 量, 额]，月K
+const tupleJson = {
+  data: quarterCandles.map(([t, o, c, h, l], i) => [
+    Math.floor(new Date(2026, i, 1).getTime() / 1000), o, c, h, l, 1000000, 500000000,
+  ]),
+};
+datasets = core.extractKlineDatasets(tupleJson);
+assert.strictEqual(datasets.length, 1, '元组数组应识别');
+assert.strictEqual(datasets[0].period, '月K');
+assert.strictEqual(datasets[0].candles[0].open, 504.7);
+assert.strictEqual(datasets[0].candles[0].close, 657.7);
+assert.strictEqual(datasets[0].candles[0].high, 677.7);
+
+// 形态三：平行数组
+const parallelJson = {
+  times: quarterCandles.map(c => c[0]),
+  opens: quarterCandles.map(c => c[1]),
+  closes: quarterCandles.map(c => c[2]),
+  highs: quarterCandles.map(c => c[3]),
+  lows: quarterCandles.map(c => c[4]),
+};
+datasets = core.extractKlineDatasets(parallelJson);
+assert.strictEqual(datasets.length, 1, '平行数组应识别');
+assert.strictEqual(datasets[0].period, '季K');
+
+// 非 K 线 JSON 不应误报
+assert.strictEqual(core.extractKlineDatasets({ data: { list: [{ name: 'a', price: 1 }, { name: 'b', price: 2 }] } }).length, 0);
+assert.strictEqual(core.extractKlineDatasets({ news: [{ title: 'x', time: '2026-01-01' }] }).length, 0);
+
+// 时间解析与财报期间映射
+assert.strictEqual(core.fiscalPeriodLabel(new Date(2026, 0, 1).getTime()), '2026/Q1');
+assert.strictEqual(core.fiscalPeriodLabel(new Date(2026, 3, 1).getTime()), '2026/H1');
+assert.strictEqual(core.fiscalPeriodLabel(new Date(2026, 9, 1).getTime()), '2026/FY');
+assert(core.parseTimeValue(20260701) === new Date(2026, 6, 1).getTime());
+assert(core.parseTimeValue('2026/07/01') === new Date(2026, 6, 1).getTime());
+console.log('K线识别: OK');
+
+console.log('全部测试通过');
