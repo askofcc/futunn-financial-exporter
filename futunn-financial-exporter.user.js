@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         富途牛牛财务表格导出
 // @namespace    futunn-financial-exporter
-// @version      0.2.1
+// @version      0.3.0
 // @description  把富途牛牛当前页面展示的财务表格（资产负债表/利润表/现金流量表等）导出为 CSV/TSV，并捕获页面 K 线数据（季K/月K/年K等）导出 CSV；口径、报表、公司均不写死，页面显示什么导什么。
 // @homepageURL  https://github.com/askofcc/futunn-financial-exporter
 // @supportURL   https://github.com/askofcc/futunn-financial-exporter/issues
@@ -360,14 +360,16 @@
   }
 
   var KLINE_FIELDS = {
-    time: ['time', 'timestamp', 'date', 'trade_date', 'kline_time', 'time_key', 'datetime', 'trade_time'],
+    time: ['time', 'timestamp', 'date', 'trade_date', 'kline_time', 'time_key', 'datetime', 'trade_time', 'k'],
     open: ['open', 'open_price', 'opening_price', 'o'],
     close: ['close', 'close_price', 'closing_price', 'c'],
     high: ['high', 'high_price', 'highest_price', 'h'],
     low: ['low', 'low_price', 'lowest_price', 'l'],
     volume: ['volume', 'vol', 'trade_volume', 'turnover_volume', 'v'],
     amount: ['amount', 'turnover', 'turnover_amount', 'trade_amount', 'money', 't'],
-    turnoverRate: ['turnover_rate', 'turnover_ratio', 'turn_rate']
+    turnoverRate: ['turnover_rate', 'turnover_ratio', 'turn_rate', 'r'],
+    change: ['cp', 'change_price', 'change_amount'],
+    lastClose: ['lc', 'last_close', 'prev_close', 'pre_close']
   };
 
   function pickField(obj, aliases) {
@@ -380,6 +382,16 @@
     return undefined;
   }
 
+  function pickFieldWithAlias(obj, aliases) {
+    var keys = Object.keys(obj);
+    for (var i = 0; i < aliases.length; i++) {
+      for (var j = 0; j < keys.length; j++) {
+        if (keys[j].toLowerCase() === aliases[i]) return { value: obj[keys[j]], alias: aliases[i] };
+      }
+    }
+    return { value: undefined, alias: null };
+  }
+
   function normalizeCandleObject(obj, fallbackTime) {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
     var time = parseTimeValue(pickField(obj, KLINE_FIELDS.time));
@@ -389,13 +401,22 @@
     if (time === null || open === null || close === null) return null;
     var high = toNum(pickField(obj, KLINE_FIELDS.high));
     var low = toNum(pickField(obj, KLINE_FIELDS.low));
+    var ratePick = pickFieldWithAlias(obj, KLINE_FIELDS.turnoverRate);
+    var rate = toNum(ratePick.value);
+    if (rate !== null && ratePick.alias === 'r') rate = rate * 100; // 富途 r 是小数，导出为 %
+    var change = toNum(pickField(obj, KLINE_FIELDS.change));
+    var lastClose = toNum(pickField(obj, KLINE_FIELDS.lastClose));
+    var changePct = null;
+    if (lastClose) changePct = (close - lastClose) / Math.abs(lastClose) * 100;
+    else if (change !== null && close - change !== 0) changePct = change / Math.abs(close - change) * 100;
     return {
       time: time, open: open, close: close,
       high: high === null ? Math.max(open, close) : high,
       low: low === null ? Math.min(open, close) : low,
+      change: change, changePct: changePct,
       volume: toNum(pickField(obj, KLINE_FIELDS.volume)),
       amount: toNum(pickField(obj, KLINE_FIELDS.amount)),
-      turnoverRate: toNum(pickField(obj, KLINE_FIELDS.turnoverRate))
+      turnoverRate: rate
     };
   }
 
@@ -508,7 +529,50 @@
     for (var j = 1; j < sorted.length; j++) diffs.push((sorted[j].time - sorted[j - 1].time) / dayMs);
     var spacing = median(diffs.filter(function (x) { return x > 0; }));
     if (!spacing || spacing > 400) return null;                // 间隔不像 K 线周期
-    return { period: inferKlinePeriod(sorted), candles: sorted, sampleKeys: sampleKeys || null };
+    return { period: inferKlinePeriod(sorted), kind: 'kline', candles: sorted, sampleKeys: sampleKeys || null };
+  }
+
+  function normalizeMinuteObject(obj) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    var time = parseTimeValue(pickField(obj, ['time', 'timestamp', 'datetime']));
+    var price = toNum(pickField(obj, ['cc_price', 'price_nominal']));
+    if (price === null) {
+      var raw = toNum(pickField(obj, ['price']));
+      if (raw !== null) price = raw / 1000; // 富途分时 price 是毫单位
+    }
+    if (time === null || price === null) return null;
+    // 必须带量/额字段，避免把普通报价列表误认成分时
+    var volume = toNum(pickField(obj, ['volume', 'vol', 'v']));
+    var amount = toNum(pickField(obj, ['turnover', 'amount', 't']));
+    if (volume === null && amount === null) return null;
+    return {
+      time: time, price: price,
+      change: toNum(pickField(obj, ['change_price', 'cp', 'change_amount'])),
+      changePct: toNum(pickField(obj, ['ratio', 'change_ratio', 'change_pct'])),
+      volume: volume, amount: amount
+    };
+  }
+
+  function finalizeMinute(rows, sampleKeys) {
+    if (!rows || rows.length < 4) return null;
+    var asc = 0, desc = 0, pairs = 0;
+    for (var i = 1; i < rows.length; i++) {
+      if (rows[i].time > rows[i - 1].time) asc++;
+      else if (rows[i].time < rows[i - 1].time) desc++;
+      pairs++;
+    }
+    if (pairs && Math.max(asc, desc) < pairs * 0.9) return null;
+    var sorted = rows.slice().sort(function (a, b) { return a.time - b.time; });
+    var spanDays = (sorted[sorted.length - 1].time - sorted[0].time) / 86400000;
+    if (spanDays > 10) return null;
+    var diffs = [];
+    for (var j = 1; j < sorted.length; j++) diffs.push((sorted[j].time - sorted[j - 1].time) / 60000);
+    var spacingMin = median(diffs.filter(function (x) { return x > 0; }));
+    if (!spacingMin || spacingMin > 30) return null;
+    return {
+      period: spanDays > 1 ? '5日' : '分时', kind: 'minute',
+      candles: sorted, sampleKeys: sampleKeys || null
+    };
   }
 
   // 递归扫描任意 JSON，找出其中的 K 线数据集
@@ -531,6 +595,14 @@
           if (tuples) {
             var ds2 = finalizeCandles(tuples, ['<tuple len=' + (node[0] ? node[0].length : '?') + '>']);
             if (ds2) { found.push(ds2); return; }
+          }
+          var minuteSample = node.slice(0, 8).map(function (item) { return normalizeMinuteObject(item); });
+          var minuteOk = minuteSample.filter(Boolean).length;
+          if (minuteOk >= Math.min(4, minuteSample.length) && minuteOk >= minuteSample.length * 0.8) {
+            var mkeys = node[0] && typeof node[0] === 'object' ? Object.keys(node[0]) : null;
+            var dsM = finalizeMinute(
+              node.map(function (item) { return normalizeMinuteObject(item); }).filter(Boolean), mkeys);
+            if (dsM) { found.push(dsM); return; }
           }
         }
         node.forEach(function (item) { walk(item, depth + 1); });
@@ -582,27 +654,43 @@
     var base = d.getFullYear() + '-' +
       String(d.getMonth() + 1).padStart(2, '0') + '-' +
       String(d.getDate()).padStart(2, '0');
-    if (period === '分时') {
+    if (period === '分时' || period === '5日') {
       base += ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
     }
     return base;
   }
 
   function klineToMatrix(dataset) {
+    if (dataset.kind === 'minute') {
+      var mMatrix = [['时间', '价格', '涨跌额', '涨跌幅%', '成交量', '成交额']];
+      dataset.candles.forEach(function (c) {
+        mMatrix.push([
+          formatCandleTime(c.time, dataset.period),
+          formatNumber(c.price),
+          c.change == null ? '' : formatNumber(c.change),
+          c.changePct == null ? '' : formatNumber(c.changePct),
+          c.volume == null ? '' : formatNumber(c.volume),
+          c.amount == null ? '' : formatNumber(c.amount)
+        ]);
+      });
+      return mMatrix;
+    }
     var withFiscal = dataset.period === '季K' || dataset.period === '年K';
     var header = ['时间'];
     if (withFiscal) header.push('财报期间');
-    header = header.concat(['开盘价', '收盘价', '最高价', '最低价', '成交量', '成交额', '换手率%']);
+    header = header.concat(['开盘价', '收盘价', '最高价', '最低价', '涨跌额', '涨跌幅%', '成交量', '成交额', '换手率%']);
     var matrix = [header];
     dataset.candles.forEach(function (c) {
       var row = [formatCandleTime(c.time, dataset.period)];
-      if (withFiscal) row.push(fiscalPeriodLabel(c.time));
+      if (withFiscal) row.push(dataset.period === '年K' ? new Date(c.time).getFullYear() + '/FY' : fiscalPeriodLabel(c.time));
       row.push(
         formatNumber(c.open), formatNumber(c.close),
         formatNumber(c.high), formatNumber(c.low),
-        c.volume === null ? '' : formatNumber(c.volume),
-        c.amount === null ? '' : formatNumber(c.amount),
-        c.turnoverRate === null ? '' : formatNumber(c.turnoverRate)
+        c.change == null ? '' : formatNumber(c.change),
+        c.changePct == null ? '' : formatNumber(c.changePct),
+        c.volume == null ? '' : formatNumber(c.volume),
+        c.amount == null ? '' : formatNumber(c.amount),
+        c.turnoverRate == null ? '' : formatNumber(c.turnoverRate)
       );
       matrix.push(row);
     });
@@ -639,7 +727,9 @@
   var PANEL_ID = 'futu-exporter-panel';
 
   /* ---- K 线请求捕获：挂钩 fetch/XHR，识别响应中的 K 线数据集 ---- */
-  var capturedKline = {};   // period -> {period, candles, urlPath}
+  var capturedKline = {};   // period -> {period, kind, candles, urlPath}
+  var currentKline = null;  // 用户当前正在看的周期（最近一次图表数据请求）
+  var currentIsChart = false;
   var seenJsonUrls = [];    // 诊断用：只记路径与参数名，不记参数值
 
   function redactUrl(url) {
@@ -668,10 +758,16 @@
     var datasets;
     try { datasets = extractKlineDatasets(json); } catch (e) { return; }
     var changed = false;
+    // 图表接口（get-kline / get-quote-minute）的数据即用户当前所看周期，优先作为当前导出对象；
+    // 其他接口里识别到的数据集只作兜底，不覆盖当前图表
+    var isChartPath = /get-kline|get-quote-minute/.test(path);
     datasets.forEach(function (ds) {
+      var entry = { period: ds.period, kind: ds.kind, candles: ds.candles, urlPath: path, sampleKeys: ds.sampleKeys };
       var prev = capturedKline[ds.period];
-      if (!prev || ds.candles.length >= prev.candles.length) {
-        capturedKline[ds.period] = { period: ds.period, candles: ds.candles, urlPath: path, sampleKeys: ds.sampleKeys };
+      if (!prev || ds.candles.length >= prev.candles.length) capturedKline[ds.period] = entry;
+      if (isChartPath || !currentIsChart) {
+        currentKline = entry;
+        currentIsChart = isChartPath || currentIsChart;
         changed = true;
       }
     });
@@ -907,27 +1003,21 @@
     }
   }
 
-  var KLINE_PERIOD_ORDER = ['季K', '月K', '年K', '周K', '日K', '分时', 'K线'];
   function refreshKlineSection(panel) {
     var statusEl = panel.querySelector('[data-role="kstatus"]');
-    var select = panel.querySelector('[data-role="kperiod"]');
-    if (!statusEl || !select) return;
-    var periods = Object.keys(capturedKline).sort(function (a, b) {
-      return KLINE_PERIOD_ORDER.indexOf(a) - KLINE_PERIOD_ORDER.indexOf(b);
-    });
-    if (!periods.length) {
-      statusEl.textContent = '尚未捕获（切到季K/月K等周期后自动捕获）';
-      select.innerHTML = '';
+    if (!statusEl) return;
+    if (!currentKline) {
+      statusEl.textContent = '尚未捕获（图表加载后自动捕获当前周期）';
       return;
     }
-    statusEl.textContent = '已捕获：' + periods.map(function (p) {
-      return p + ' ' + capturedKline[p].candles.length + '根';
-    }).join('、');
-    var current = select.value;
-    select.innerHTML = periods.map(function (p) {
-      return '<option value="' + p + '">' + p + '</option>';
-    }).join('');
-    select.value = periods.indexOf(current) >= 0 ? current : periods[0];
+    var last = currentKline.candles[currentKline.candles.length - 1];
+    var lastText = '';
+    if (last) {
+      var lastPrice = currentKline.kind === 'minute' ? last.price : last.close;
+      lastText = '，最新 ' + formatCandleTime(last.time, currentKline.period) + ' ' + formatNumber(lastPrice);
+    }
+    statusEl.textContent = '当前图表：' + currentKline.period + ' · ' +
+      currentKline.candles.length + '根' + lastText;
   }
 
   function lightMeta() {
@@ -962,10 +1052,10 @@
       '</div>' +
       '<div style="border-top:1px solid #eee;margin-top:10px;padding-top:8px">' +
       '<div style="font-weight:600;margin-bottom:2px">K线导出</div>' +
-      '<div data-role="kstatus" style="color:#888;font-size:12px;margin-bottom:6px">尚未捕获（切到季K/月K等周期后自动捕获）</div>' +
+      '<div data-role="kstatus" style="color:#888;font-size:12px;margin-bottom:6px">尚未捕获（图表加载后自动捕获当前周期）</div>' +
       '<div style="display:flex;gap:6px">' +
-      '<select data-role="kperiod" style="flex:1;padding:5px;border:1px solid #ddd;border-radius:6px;background:#fff"></select>' +
-      '<button data-role="kcsv" style="flex:1;padding:6px 0;border:0;border-radius:6px;background:#ff6a00;color:#fff;cursor:pointer">导出 K线 CSV</button>' +
+      '<button data-role="kcsv" style="flex:1;padding:6px 0;border:0;border-radius:6px;background:#ff6a00;color:#fff;cursor:pointer">下载 CSV</button>' +
+      '<button data-role="ktsv" style="flex:1;padding:6px 0;border:1px solid #ddd;border-radius:6px;background:#fff;cursor:pointer">复制 TSV</button>' +
       '</div></div>' +
       '<button data-role="diag" style="margin-top:6px;padding:0;border:0;background:none;color:#999;font-size:12px;cursor:pointer">复制诊断信息</button>';
     document.body.appendChild(panel);
@@ -994,23 +1084,38 @@
         setStatus(panel, '复制失败，请改用下载 CSV');
       });
     });
-    panel.querySelector('[data-role="kcsv"]').addEventListener('click', function () {
-      var period = panel.querySelector('[data-role="kperiod"]').value;
-      var dataset = capturedKline[period];
-      if (!dataset) {
-        panel.querySelector('[data-role="kstatus"]').textContent =
-          '尚未捕获到K线数据：请先在页面上切到季K等周期，再点导出';
-        return;
-      }
+    function klineFilename(dataset) {
       var meta = lightMeta();
       var d = new Date();
       var ymd = d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') +
         String(d.getDate()).padStart(2, '0');
-      var filename = [meta.code, meta.name, period, ymd].filter(Boolean)
+      return [meta.code, meta.name, dataset.period, ymd].filter(Boolean)
         .map(sanitizeFilename).join('-') + '.csv';
-      downloadCSV(klineToMatrix(dataset), filename);
+    }
+    panel.querySelector('[data-role="kcsv"]').addEventListener('click', function () {
+      if (!currentKline) {
+        panel.querySelector('[data-role="kstatus"]').textContent =
+          '尚未捕获到图表数据：等图表加载完成后再点导出';
+        return;
+      }
+      var filename = klineFilename(currentKline);
+      downloadCSV(klineToMatrix(currentKline), filename);
       panel.querySelector('[data-role="kstatus"]').textContent =
-        '已导出 ' + dataset.candles.length + ' 根' + period + '：' + filename;
+        '已导出 ' + currentKline.candles.length + ' 根' + currentKline.period + '：' + filename;
+    });
+    panel.querySelector('[data-role="ktsv"]').addEventListener('click', function () {
+      if (!currentKline) {
+        panel.querySelector('[data-role="kstatus"]').textContent =
+          '尚未捕获到图表数据：等图表加载完成后再点导出';
+        return;
+      }
+      var dataset = currentKline;
+      copyText(toTSV(klineToMatrix(dataset))).then(function () {
+        panel.querySelector('[data-role="kstatus"]').textContent =
+          '已复制 ' + dataset.candles.length + ' 根' + dataset.period + '，可粘贴到飞书表格';
+      }, function () {
+        panel.querySelector('[data-role="kstatus"]').textContent = '复制失败，请改用下载 CSV';
+      });
     });
     panel.querySelector('[data-role="diag"]').addEventListener('click', function () {
       var parsed = parsePage();
@@ -1023,6 +1128,7 @@
         rows: parsed.grid ? parsed.grid.rows.length : null,
         firstLabels: parsed.grid ? parsed.grid.rows.slice(0, 5).map(function (r) { return r.label; }) : null,
         firstRowCells: parsed.grid ? parsed.grid.rows[0].cells.slice(0, 3) : null,
+        klineCurrent: currentKline ? { period: currentKline.period, kind: currentKline.kind, candles: currentKline.candles.length, urlPath: currentKline.urlPath } : null,
         klineCaptured: Object.keys(capturedKline).map(function (p) {
           return { period: p, candles: capturedKline[p].candles.length, urlPath: capturedKline[p].urlPath, sampleKeys: capturedKline[p].sampleKeys };
         }),

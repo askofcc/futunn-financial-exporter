@@ -178,7 +178,7 @@ assert.strictEqual(datasets[0].period, '季K');
 assert.strictEqual(datasets[0].candles.length, 6);
 assert.strictEqual(datasets[0].candles[4].close, 431.0);
 let kMatrix = core.klineToMatrix(datasets[0]);
-assert.deepStrictEqual(kMatrix[0], ['时间', '财报期间', '开盘价', '收盘价', '最高价', '最低价', '成交量', '成交额', '换手率%']);
+assert.deepStrictEqual(kMatrix[0], ['时间', '财报期间', '开盘价', '收盘价', '最高价', '最低价', '涨跌额', '涨跌幅%', '成交量', '成交额', '换手率%']);
 assert.strictEqual(kMatrix[5][0], '2026-07-01');
 assert.strictEqual(kMatrix[5][1], '2026/Q9', '三季度季K 对齐财报 2026/Q9');
 assert.strictEqual(kMatrix[5][3], '431');
@@ -255,6 +255,44 @@ const descJson = { list: objJson.data.list.slice().reverse() };
 datasets = core.extractKlineDatasets(descJson);
 assert.strictEqual(datasets.length, 1, '降序 K 线应识别');
 assert.strictEqual(datasets[0].candles[0].close, 657.7);
+// 真实样本（2026-12-14 实测腾讯 00700 get-kline 季K 响应节选）：k=时间戳秒，t=成交额，r=换手率小数
+const realQuarterJson = { code: 0, message: '成功', data: { list: [
+  { k: 1080748800, o: '-22.817441393', c: '-22.831268013', h: '-22.771352661', l: '-22.895792238', v: 3992231265, t: 3210624443, r: 0.43788, lc: -22.94188097, cp: '0.110612957' },
+  { k: 1088611200, o: '-22.835876886', c: '-22.923445477', h: '-22.803614773', l: '-23.001796322', v: 2204741701, t: 1566158956, r: 0.19817, lc: -22.831268013, cp: '-0.092177464' },
+  { k: 1096560000, o: '-22.923445477', c: '-22.766743788', h: '-22.453340408', l: '-22.923445477', v: 2855929063, t: 2563286542, r: 0.27045, lc: -22.923445477, cp: '0.156701689' },
+  { k: 1104508800, o: '-22.757526041', c: '-22.582388859', h: '-22.52708238', l: '-22.835876886', v: 1952811686, t: 1803218293, r: 0.20398, lc: -22.766743788, cp: '0.184354929' },
+  { k: 1774972800, o: '498.7', c: '429.8', h: '521.2', l: '411', v: 1771636742, t: 817058241569, r: 0.19436, lc: 478.7, cp: '-48.9' },
+  { k: 1782835200, o: '442.6', c: '431', h: '497.8', l: '419', v: 1711121002, t: 778003655087, r: 0.18815, lc: 429.8, cp: '1.2' },
+  { k: 1790784000, o: '422', c: '351.2', h: '431.2', l: '333', v: 1260339129, t: 479521100415, r: 0.13863, lc: 431, cp: '-79.8' },
+] } };
+datasets = core.extractKlineDatasets(realQuarterJson);
+assert.strictEqual(datasets.length, 1, '真实季K样本应识别');
+assert.strictEqual(datasets[0].period, '季K');
+const realMatrix = core.klineToMatrix(datasets[0]);
+assert.strictEqual(realMatrix[1][0], '2004-04-01');
+assert.strictEqual(realMatrix[6][0], '2026-07-01');
+assert.strictEqual(realMatrix[6][1], '2026/Q9');
+assert.strictEqual(realMatrix[6][3], '431', '2026Q3 收盘与图表悬停一致');
+assert.strictEqual(realMatrix[7][3], '351.2', '当前季收盘与现价一致');
+assert.strictEqual(realMatrix[7][9], '479521100415', 't 是成交额');
+assert(Math.abs(parseFloat(realMatrix[7][10]) - 13.863) < 1e-9, 'r 小数转换手率%');
+
+// 真实样本：分时 get-quote-minute 节选（price 毫单位，cc_price 实际价，ratio 为 %）
+const realMinuteJson = { code: 0, data: { list: [
+  { time: 1797211800, price: 354000, cc_price: 354, volume: 817300, turnover: 289324200, ratio: '1.96', change_price: 6.8 },
+  { time: 1797211860, price: 353800, cc_price: 353.8, volume: 500000, turnover: 176900000, ratio: '1.90', change_price: 6.6 },
+  { time: 1797211920, price: 353600, cc_price: 353.6, volume: 400000, turnover: 141440000, ratio: '1.84', change_price: 6.4 },
+  { time: 1797235200, price: 351200, cc_price: 351.2, volume: 1463600, turnover: 514109900, ratio: '1.15', change_price: 4 },
+] } };
+datasets = core.extractKlineDatasets(realMinuteJson);
+assert.strictEqual(datasets.length, 1, '真实分时样本应识别');
+assert.strictEqual(datasets[0].period, '分时');
+assert.strictEqual(datasets[0].kind, 'minute');
+const minuteMatrix = core.klineToMatrix(datasets[0]);
+assert.deepStrictEqual(minuteMatrix[0], ['时间', '价格', '涨跌额', '涨跌幅%', '成交量', '成交额']);
+assert.strictEqual(minuteMatrix[1][1], '354');
+assert.strictEqual(minuteMatrix[4][1], '351.2');
+assert(minuteMatrix[1][0].endsWith('09:30'), '分时时间带时分: ' + minuteMatrix[1][0]);
 console.log('K线识别: OK');
 
 console.log('全部测试通过');
