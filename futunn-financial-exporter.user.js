@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         富途牛牛财务表格导出
 // @namespace    futunn-financial-exporter
-// @version      0.3.0
+// @version      0.3.1
 // @description  把富途牛牛当前页面展示的财务表格（资产负债表/利润表/现金流量表等）导出为 CSV/TSV，并捕获页面 K 线数据（季K/月K/年K等）导出 CSV；口径、报表、公司均不写死，页面显示什么导什么。
 // @homepageURL  https://github.com/askofcc/futunn-financial-exporter
 // @supportURL   https://github.com/askofcc/futunn-financial-exporter/issues
@@ -1152,6 +1152,19 @@
     }, 800);
   }
 
+  function ingestInitialState() {
+    try {
+      var state = window.__INITIAL_STATE__;
+      if (!state || typeof state !== 'object') return;
+      var datasets = extractKlineDatasets(state);
+      datasets.forEach(function (ds) {
+        var entry = { period: ds.period, kind: ds.kind, candles: ds.candles, urlPath: '(initial-state)', sampleKeys: ds.sampleKeys };
+        capturedKline[ds.period] = entry;
+        if (!currentKline) { currentKline = entry; currentIsChart = true; }
+      });
+    } catch (e) { /* 忽略，不影响页面 */ }
+  }
+
   // document-start 先挂钩网络请求，捕获 K 线数据；面板等 DOM 就绪后再建
   hookNetwork();
   // 单页应用切换报表/口径时页面不刷新，靠 DOM 变化重新检测、面板被清掉时自动恢复。
@@ -1183,6 +1196,7 @@
   function initDom() {
     if (domInited || !document.body) return;
     domInited = true;
+    ingestInitialState();
     ensurePanel();
     observer.observe(document.body, { childList: true, subtree: true });
   }
