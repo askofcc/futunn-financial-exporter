@@ -219,6 +219,42 @@ assert.strictEqual(core.fiscalPeriodLabel(new Date(2026, 3, 1).getTime()), '2026
 assert.strictEqual(core.fiscalPeriodLabel(new Date(2026, 9, 1).getTime()), '2026/FY');
 assert(core.parseTimeValue(20260701) === new Date(2026, 6, 1).getTime());
 assert(core.parseTimeValue('2026/07/01') === new Date(2026, 6, 1).getTime());
+// 回归：t 是成交额而非时间时，不能把成交额当时间戳导出（v0.2.0 实测 bug：日期跑到公元 4847 年）
+const bogusJson = {
+  data: {
+    list: quarterCandles.map(([t, o, c, h, l], i) => ({
+      o, c, h, l, v: 1700000000, t: 1081382400 + i * 9876543210,
+    })),
+  },
+};
+assert.strictEqual(core.extractKlineDatasets(bogusJson).length, 0,
+  '只有成交额 t、没有时间字段的数据集必须拒绝，不能导出错误日期');
+
+// 时间数组与 K 线对象数组并列时应能拼起来，t 作为成交额
+const zipJson = {
+  times: quarterCandles.map(c => c[0]),
+  list: quarterCandles.map(([t, o, c, h, l]) => ({ o, c, h, l, v: 1700000000, t: 90000000000 })),
+};
+datasets = core.extractKlineDatasets(zipJson);
+assert.strictEqual(datasets.length, 1, '并列时间数组应能拼出数据集');
+assert.strictEqual(datasets[0].period, '季K');
+assert.strictEqual(datasets[0].candles[4].close, 431.0);
+assert.strictEqual(datasets[0].candles[4].amount, 90000000000);
+
+// 元组时间在末尾的形态
+const tupleEndJson = {
+  data: quarterCandles.map(([t, o, c, h, l]) => [o, c, h, l, 1700000000, 90000000000, t]),
+};
+datasets = core.extractKlineDatasets(tupleEndJson);
+assert.strictEqual(datasets.length, 1, '元组时间在末尾应识别');
+assert.strictEqual(datasets[0].period, '季K');
+assert.strictEqual(datasets[0].candles[5].close, 351.2);
+
+// 降序排列的 K 线也应接受并排正
+const descJson = { list: objJson.data.list.slice().reverse() };
+datasets = core.extractKlineDatasets(descJson);
+assert.strictEqual(datasets.length, 1, '降序 K 线应识别');
+assert.strictEqual(datasets[0].candles[0].close, 657.7);
 console.log('K线识别: OK');
 
 console.log('全部测试通过');
