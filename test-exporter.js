@@ -119,6 +119,14 @@ for (const layout of ['side', 'stacked', 'noyoy']) {
   assert.strictEqual(transposed[0][1], '资产合计（亿CNY）');
   assert.strictEqual(transposed[1][0], '2026/Q9');
   assert.strictEqual(transposed[1][1], '23500');
+  // 图表版：期间正序（旧→新），指标做列供飞书按字段名选系列
+  const chart = core.transposeMatrix(matrix, true);
+  assert.strictEqual(chart[1][0], '2021/FY', '图表版首行应为最旧期间');
+  assert.strictEqual(chart[chart.length - 1][0], '2026/Q9', '图表版末行应为最新期间');
+  assert.strictEqual(chart[chart.length - 1][1], '23500', '正序后数值仍与期间对齐');
+  assert.ok(core.periodKey('2026/Q1') < core.periodKey('2026/H1'));
+  assert.ok(core.periodKey('2026/H1') < core.periodKey('2026/Q9'));
+  assert.ok(core.periodKey('2026/Q9') < core.periodKey('2026/FY'));
 
   const csv = core.toCSV(matrix);
   assert(csv.charCodeAt(0) === 0xfeff, 'CSV 带 BOM');
@@ -294,5 +302,37 @@ assert.strictEqual(minuteMatrix[1][1], '354');
 assert.strictEqual(minuteMatrix[4][1], '351.2');
 assert(minuteMatrix[1][0].endsWith('09:30'), '分时时间带时分: ' + minuteMatrix[1][0]);
 console.log('K线识别: OK');
+
+// 三表合并底表：结构化 financial 数据 -> 宽表（期间正序、字段带报表前缀）
+const fakeFinancial = {
+  financialColumns: [
+    { label: '2026/Q9', currencyInfo: 'CNY', values: { '1': { value: '1825.08亿' }, '2': { value: '19.70' } } },
+    { label: '2025/FY', currencyInfo: 'CNY', values: { '1': { value: '2000亿' } } },
+  ],
+  fieldDefinitions: [
+    { id: '1', name: '净利润' },
+    { id: '2', name: '基本每股收益' },
+    { id: '3', name: '无数据字段' },
+  ],
+};
+const isMatrix = core.financialStateToMatrix(fakeFinancial);
+assert.strictEqual(isMatrix.length, 3, '无数据字段应过滤');
+assert.deepStrictEqual(isMatrix[1], ['净利润', '亿CNY', '1825.08', '2000']);
+const cfMatrix = [['指标', '单位', '2026/Q9', '2025/FY'],
+  ['经营活动现金流量净额', '亿CNY', '1567.13', '3000']];
+const merged = core.mergeStatementMatrices([
+  { name: '利润表', matrix: isMatrix },
+  { name: '现金流量表', matrix: cfMatrix },
+]);
+assert.deepStrictEqual(merged[0],
+  ['期间', '利润表-净利润（亿CNY）', '利润表-基本每股收益', '现金流量表-经营活动现金流量净额（亿CNY）']);
+assert.strictEqual(merged[1][0], '2025/FY', '合并底表期间正序');
+assert.strictEqual(merged[2][0], '2026/Q9');
+assert.strictEqual(merged[2][1], '1825.08');
+assert.strictEqual(merged[1][2], '', '缺失期为空');
+const extracted = core.extractInitialState(
+  '<script>window.__INITIAL_STATE__={"a":{"b":"}not end"},"financial":{"x":1}};</script>');
+assert.strictEqual(extracted.financial.x, 1, '初始状态提取应处理字符串内花括号');
+console.log('三表合并: OK');
 
 console.log('全部测试通过');

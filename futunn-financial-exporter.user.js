@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         富途牛牛财务表格导出
 // @namespace    futunn-financial-exporter
-// @version      0.3.3
+// @version      0.4.0
 // @description  把富途牛牛当前页面展示的财务表格（资产负债表/利润表/现金流量表等）导出为 CSV/TSV，并捕获页面 K 线数据（季K/月K/年K等）导出 CSV；口径、报表、公司均不写死，页面显示什么导什么。
 // @homepageURL  https://github.com/askofcc/futunn-financial-exporter
 // @supportURL   https://github.com/askofcc/futunn-financial-exporter/issues
@@ -278,8 +278,21 @@
     return matrix;
   }
 
+  // 期间排序键：2026/Q1 < 2026/H1 < 2026/Q9 < 2026/FY；日期类标签按字符串
+  function periodKey(p) {
+    var m = String(p).match(/(\d{4})\s*[/\-]\s*(Q1|H1|Q9|Q3|FY|TTM)/i);
+    if (m) {
+      var rank = { Q1: 1, H1: 2, Q9: 3, Q3: 3, FY: 4, TTM: 5 }[m[2].toUpperCase()];
+      return parseInt(m[1], 10) * 10 + rank;
+    }
+    var d = String(p).match(/(\d{4})[-\/](\d{1,2})/);
+    if (d) return parseInt(d[1], 10) * 100 + parseInt(d[2], 10);
+    return null;
+  }
+
   // 转置：期间做行、指标做列（单位并入列名）
-  function transposeMatrix(matrix) {
+  // chronological=true 时期间按从旧到新排（飞书图表横轴按表内顺序画）
+  function transposeMatrix(matrix, chronological) {
     var periods = matrix[0].slice(2);
     var names = [];
     var seen = {};
@@ -289,8 +302,15 @@
       else seen[name] = 1;
       names.push(name);
     }
+    var order = periods.map(function (p, ci) { return ci; });
+    if (chronological && periods.length > 1) {
+      var k0 = periodKey(periods[0]);
+      var k1 = periodKey(periods[periods.length - 1]);
+      if (k0 != null && k1 != null && k0 > k1) order.reverse();
+    }
     var out = [['期间'].concat(names)];
-    periods.forEach(function (p, ci) {
+    order.forEach(function (ci) {
+      var p = periods[ci];
       var row = [p];
       for (var r = 1; r < matrix.length; r++) row.push(matrix[r][ci + 2] == null ? '' : matrix[r][ci + 2]);
       out.push(row);
@@ -697,6 +717,100 @@
     return matrix;
   }
 
+  /* ---- 三表合并底表：从页面服务端渲染的结构化数据拼宽表 ---- */
+
+  // financial: __INITIAL_STATE__.financial（financialColumns + fieldDefinitions）
+  // 输出与 buildMatrix 相同形态：[指标, 单位, 各期间...]
+  function financialStateToMatrix(financial) {
+    if (!financial || !financial.financialColumns || !financial.fieldDefinitions) return null;
+    var cols = financial.financialColumns;
+    var periods = cols.map(function (c) { return c.label; });
+    var currency = cols.length ? cols[0].currencyInfo : '';
+    var present = {};
+    cols.forEach(function (c) {
+      Object.keys(c.values || {}).forEach(function (id) { present[id] = 1; });
+    });
+    var matrix = [['指标', '单位'].concat(periods)];
+    financial.fieldDefinitions.forEach(function (def) {
+      if (!present[def.id]) return;
+      var cells = cols.map(function (c) {
+        var v = (c.values || {})[def.id];
+        return v ? v.value : '--';
+      });
+      var cleaned = cells.map(function (v) { return cleanValue(v, currency); });
+      var units = {};
+      cleaned.forEach(function (c) { if (c.unit) units[c.unit] = 1; });
+      var unitList = Object.keys(units);
+      var unit = unitList.length === 1 ? unitList[0] : (unitList.length > 1 ? '混合' : '');
+      var values = cleaned.map(function (c, idx) {
+        if (unit === '混合' && c.unit && c.value !== '') return String(cells[idx]).replace(/,/g, '');
+        return c.value;
+      });
+      var name = def.name || ('未命名' + def.id);
+      matrix.push([name, unit].concat(values));
+    });
+    return matrix;
+  }
+
+  // statements: [{name:'利润表', matrix}, ...] -> 宽表：期间做行（正序）、字段带报表前缀做列
+  function mergeStatementMatrices(statements) {
+    var periodSet = {};
+    statements.forEach(function (st) {
+      st.matrix[0].slice(2).forEach(function (p) { periodSet[p] = 1; });
+    });
+    var periods = Object.keys(periodSet).sort(function (a, b) {
+      var ka = periodKey(a), kb = periodKey(b);
+      if (ka != null && kb != null) return ka - kb;
+      return String(a) < String(b) ? -1 : 1;
+    });
+    var header = ['期间'];
+    var columns = []; // {valuesByPeriod}
+    statements.forEach(function (st) {
+      var stPeriods = st.matrix[0].slice(2);
+      for (var r = 1; r < st.matrix.length; r++) {
+        var row = st.matrix[r];
+        header.push(st.name + '-' + row[0] + (row[1] ? '（' + row[1] + '）' : ''));
+        var byPeriod = {};
+        stPeriods.forEach(function (p, ci) { byPeriod[p] = row[ci + 2] == null ? '' : row[ci + 2]; });
+        columns.push(byPeriod);
+      }
+    });
+    var out = [header];
+    periods.forEach(function (p) {
+      out.push([p].concat(columns.map(function (c) { return c[p] == null ? '' : c[p]; })));
+    });
+    return out;
+  }
+
+  // 从页面 HTML 文本里提取 window.__INITIAL_STATE__ 的 JSON
+  function extractInitialState(html) {
+    var marker = '__INITIAL_STATE__';
+    var i = html.indexOf(marker);
+    if (i < 0) return null;
+    var start = html.indexOf('{', i);
+    if (start < 0) return null;
+    var depth = 0, inStr = false, esc = false;
+    for (var j = start; j < html.length; j++) {
+      var c = html[j];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (c === '\\') esc = true;
+        else if (c === '"') inStr = false;
+      } else {
+        if (c === '"') inStr = true;
+        else if (c === '{') depth++;
+        else if (c === '}') {
+          depth--;
+          if (depth === 0) {
+            try { return JSON.parse(html.slice(start, j + 1)); } catch (e) { return null; }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+
   var core = {
     PERIOD_RE: PERIOD_RE,
     findPeriodHeader: findPeriodHeader,
@@ -706,6 +820,10 @@
     cleanYoY: cleanYoY,
     buildMatrix: buildMatrix,
     transposeMatrix: transposeMatrix,
+    periodKey: periodKey,
+    financialStateToMatrix: financialStateToMatrix,
+    mergeStatementMatrices: mergeStatementMatrices,
+    extractInitialState: extractInitialState,
     toCSV: toCSV,
     toTSV: toTSV,
     sanitizeFilename: sanitizeFilename,
@@ -923,7 +1041,7 @@
     return { leaves: leaves, header: header, currency: currency, meta: meta, grid: grid };
   }
 
-  function currentMatrix(includeYoY, transpose) {
+  function currentMatrix(includeYoY, transpose, chronological) {
     var parsed = parsePage();
     var matrix = null;
     var kind = '';
@@ -935,7 +1053,7 @@
       kind = matrix ? 'native' : '';
     }
     if (!matrix) return { parsed: parsed, matrix: null, kind: '' };
-    if (transpose && kind === 'financial') matrix = transposeMatrix(matrix);
+    if (transpose && kind === 'financial') matrix = transposeMatrix(matrix, chronological);
     return { parsed: parsed, matrix: matrix, kind: kind };
   }
 
@@ -1050,8 +1168,10 @@
       '<button data-role="csv" style="flex:1;padding:6px 0;border:0;border-radius:6px;background:#ff6a00;color:#fff;cursor:pointer">下载 CSV</button>' +
       '<button data-role="tsv" style="flex:1;padding:6px 0;border:1px solid #ddd;border-radius:6px;background:#fff;cursor:pointer">复制 TSV</button>' +
       '</div>' +
+      '<button data-role="chart-tsv" style="width:100%;margin-top:6px;padding:6px 0;border:1px solid #ff6a00;border-radius:6px;background:#fff7f0;color:#ff6a00;cursor:pointer">复制图表版 TSV（期间做行·正序）</button>' +
+      '<button data-role="merge-tsv" style="width:100%;margin-top:6px;padding:6px 0;border:0;border-radius:6px;background:#222;color:#fff;cursor:pointer">复制三表合并底表 TSV</button>' +
       '<div style="border-top:1px solid #eee;margin-top:10px;padding-top:8px">' +
-      '<div style="font-weight:600;margin-bottom:2px">K线导出 <span style="color:#bbb;font-weight:400;font-size:11px">v0.3.3</span></div>' +
+      '<div style="font-weight:600;margin-bottom:2px">K线导出 <span style="color:#bbb;font-weight:400;font-size:11px">v0.4.0</span></div>' +
       '<div data-role="kstatus" style="color:#888;font-size:12px;margin-bottom:6px">尚未捕获：首屏数据未走请求，切到其他周期再切回即可捕获</div>' +
       '<div style="display:flex;gap:6px">' +
       '<button data-role="kcsv" style="flex:1;padding:6px 0;border:0;border-radius:6px;background:#ff6a00;color:#fff;cursor:pointer">下载 CSV</button>' +
@@ -1082,6 +1202,54 @@
         setStatus(panel, '已复制 ' + (res.matrix.length - 1) + ' 行，可粘贴到飞书表格');
       }, function () {
         setStatus(panel, '复制失败，请改用下载 CSV');
+      });
+    });
+    panel.querySelector('[data-role="chart-tsv"]').addEventListener('click', function () {
+      var o = opts();
+      var res = currentMatrix(o.includeYoY, true, true);
+      if (!res.matrix || res.kind !== 'financial') { setStatus(panel, '未检测到可导出的财务表格'); return; }
+      copyText(toTSV(res.matrix)).then(function () {
+        setStatus(panel, '已复制图表版 ' + (res.matrix.length - 1) + ' 期 × ' +
+          (res.matrix[0].length - 1) + ' 个指标，粘到飞书新表后按列选字段画图');
+      }, function () {
+        setStatus(panel, '复制失败，请勾选转置后用下载 CSV');
+      });
+    });
+
+    var STATEMENTS = [
+      { name: '利润表', seg: 'financials-income-statement' },
+      { name: '资产负债表', seg: 'financials-balance-sheet' },
+      { name: '现金流量表', seg: 'financials-cash-flow' }
+    ];
+    function fetchStatement(seg) {
+      var path = location.pathname.replace(/financials-[a-z-]+$/, seg);
+      if (path === location.pathname) path = location.pathname.replace(/\/?$/, '/' + seg);
+      return fetch(path, { credentials: 'include' })
+        .then(function (r) { return r.text(); })
+        .then(function (html) {
+          var state = extractInitialState(html);
+          return state && state.financial ? financialStateToMatrix(state.financial) : null;
+        });
+    }
+    panel.querySelector('[data-role="merge-tsv"]').addEventListener('click', function () {
+      setStatus(panel, '正在抓三张表合并…');
+      Promise.all(STATEMENTS.map(function (st) {
+        return fetchStatement(st.seg).then(function (matrix) {
+          return { name: st.name, matrix: matrix };
+        });
+      })).then(function (statements) {
+        var missing = statements.filter(function (st) { return !st.matrix; });
+        if (missing.length) {
+          setStatus(panel, '合并失败：' + missing.map(function (s) { return s.name; }).join('、') + '未拿到数据');
+          return;
+        }
+        var merged = mergeStatementMatrices(statements);
+        return copyText(toTSV(merged)).then(function () {
+          setStatus(panel, '已复制合并底表 ' + (merged.length - 1) + ' 期 × ' +
+            (merged[0].length - 1) + ' 个字段（累计季报口径），粘到飞书即可选字段画图');
+        });
+      }).catch(function () {
+        setStatus(panel, '合并失败：抓取三张表时出错');
       });
     });
     function klineFilename(dataset) {
