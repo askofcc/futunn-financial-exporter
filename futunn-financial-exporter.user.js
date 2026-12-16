@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         富途牛牛财务表格导出
 // @namespace    futunn-financial-exporter
-// @version      0.4.1
+// @version      0.4.2
 // @description  把富途牛牛当前页面展示的财务表格（资产负债表/利润表/现金流量表等）导出为 CSV/TSV，并捕获页面 K 线数据（季K/月K/年K等）导出 CSV；口径、报表、公司均不写死，页面显示什么导什么。
 // @homepageURL  https://github.com/askofcc/futunn-financial-exporter
 // @supportURL   https://github.com/askofcc/futunn-financial-exporter/issues
@@ -1176,7 +1176,7 @@
       '<button data-role="chart-tsv" style="width:100%;margin-top:6px;padding:6px 0;border:1px solid #ff6a00;border-radius:6px;background:#fff7f0;color:#ff6a00;cursor:pointer">复制图表版 TSV（期间做行·正序）</button>' +
       '<button data-role="merge-tsv" style="width:100%;margin-top:6px;padding:6px 0;border:0;border-radius:6px;background:#222;color:#fff;cursor:pointer">复制三表合并底表 TSV</button>' +
       '<div style="border-top:1px solid #eee;margin-top:10px;padding-top:8px">' +
-      '<div style="font-weight:600;margin-bottom:2px">K线导出 <span style="color:#bbb;font-weight:400;font-size:11px">v0.4.1</span></div>' +
+      '<div style="font-weight:600;margin-bottom:2px">K线导出 <span style="color:#bbb;font-weight:400;font-size:11px">v0.4.2</span></div>' +
       '<div data-role="kstatus" style="color:#888;font-size:12px;margin-bottom:6px">尚未捕获：首屏数据未走请求，切到其他周期再切回即可捕获</div>' +
       '<div style="display:flex;gap:6px">' +
       '<button data-role="kcsv" style="flex:1;padding:6px 0;border:0;border-radius:6px;background:#ff6a00;color:#fff;cursor:pointer">下载 CSV</button>' +
@@ -1226,30 +1226,54 @@
       { name: '资产负债表', seg: 'financials-balance-sheet' },
       { name: '现金流量表', seg: 'financials-cash-flow' }
     ];
-    function fetchStatement(seg) {
-      if (location.pathname.endsWith(seg) && window.__INITIAL_STATE__ &&
-          window.__INITIAL_STATE__.financial) {
-        return Promise.resolve(financialStateToMatrix(window.__INITIAL_STATE__.financial));
+    function fetchStatement(st) {
+      var seg = st.seg;
+      var isCurrent = location.pathname.indexOf(seg) >= 0;
+      // 当前页这张表：优先页面结构化数据，其次 DOM 解析（面板已检测到的那张）
+      if (isCurrent) {
+        var state = window.__INITIAL_STATE__;
+        if (state && state.financial) {
+          var m = financialStateToMatrix(state.financial);
+          if (m && m.length > 1) return Promise.resolve({ name: st.name, matrix: m, debug: 'state' });
+        }
+        var dom = currentMatrix(false, false);
+        if (dom.matrix && dom.kind === 'financial') {
+          // DOM 版含表尾元信息行（截止日期等），合并时剔除
+          var rows = dom.matrix.filter(function (r, i) {
+            return i === 0 || ['截止日期', '会计准则', '审计意见'].indexOf(r[0]) < 0;
+          });
+          return Promise.resolve({ name: st.name, matrix: rows, debug: 'dom' });
+        }
       }
-      var path = location.pathname.replace(/financials-[a-z-]+$/, seg);
+      var path = location.pathname.replace(/financials-[a-z-]+\/?$/, seg);
       if (path === location.pathname) path = location.pathname.replace(/\/?$/, '/' + seg);
-      return fetch(path, { credentials: 'include' })
-        .then(function (r) { return r.text(); })
-        .then(function (html) {
-          var state = extractInitialState(html);
-          return state && state.financial ? financialStateToMatrix(state.financial) : null;
+      return fetch(path, { credentials: 'include', cache: 'no-store' })
+        .then(function (r) {
+          return r.text().then(function (html) { return { status: r.status, html: html }; });
+        })
+        .then(function (res) {
+          var state = extractInitialState(res.html);
+          var matrix = state && state.financial ? financialStateToMatrix(state.financial) : null;
+          if (matrix && matrix.length <= 1) matrix = null;
+          return {
+            name: st.name, matrix: matrix,
+            debug: 'http' + res.status + '/len' + res.html.length +
+              '/marker' + (res.html.indexOf('__INITIAL_STATE__') >= 0 ? 1 : 0) +
+              '/fin' + (state && state.financial ? 1 : 0)
+          };
+        })
+        .catch(function (e) {
+          return { name: st.name, matrix: null, debug: 'fetchError' };
         });
     }
     panel.querySelector('[data-role="merge-tsv"]').addEventListener('click', function () {
       setStatus(panel, '正在抓三张表合并…');
-      Promise.all(STATEMENTS.map(function (st) {
-        return fetchStatement(st.seg).then(function (matrix) {
-          return { name: st.name, matrix: matrix };
-        });
-      })).then(function (statements) {
+      Promise.all(STATEMENTS.map(fetchStatement)).then(function (statements) {
         var missing = statements.filter(function (st) { return !st.matrix; });
         if (missing.length) {
-          setStatus(panel, '合并失败：' + missing.map(function (s) { return s.name; }).join('、') + '未拿到数据');
+          setStatus(panel, '合并失败：' + missing.map(function (s) {
+            return s.name + '(' + s.debug + ')';
+          }).join('、'));
           return;
         }
         var merged = mergeStatementMatrices(statements);
