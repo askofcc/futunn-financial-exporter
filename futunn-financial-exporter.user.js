@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         富途牛牛财务表格导出
 // @namespace    futunn-financial-exporter
-// @version      0.4.0
+// @version      0.4.1
 // @description  把富途牛牛当前页面展示的财务表格（资产负债表/利润表/现金流量表等）导出为 CSV/TSV，并捕获页面 K 线数据（季K/月K/年K等）导出 CSV；口径、报表、公司均不写死，页面显示什么导什么。
 // @homepageURL  https://github.com/askofcc/futunn-financial-exporter
 // @supportURL   https://github.com/askofcc/futunn-financial-exporter/issues
@@ -783,33 +783,38 @@
   }
 
   // 从页面 HTML 文本里提取 window.__INITIAL_STATE__ 的 JSON
+  // 页面里可能多次出现该字符串，逐个尝试，取带 financial/stock_info 的那个
   function extractInitialState(html) {
     var marker = '__INITIAL_STATE__';
-    var i = html.indexOf(marker);
-    if (i < 0) return null;
-    var start = html.indexOf('{', i);
-    if (start < 0) return null;
-    var depth = 0, inStr = false, esc = false;
-    for (var j = start; j < html.length; j++) {
-      var c = html[j];
-      if (inStr) {
-        if (esc) esc = false;
-        else if (c === '\\') esc = true;
-        else if (c === '"') inStr = false;
-      } else {
-        if (c === '"') inStr = true;
-        else if (c === '{') depth++;
-        else if (c === '}') {
-          depth--;
-          if (depth === 0) {
-            try { return JSON.parse(html.slice(start, j + 1)); } catch (e) { return null; }
+    var from = 0;
+    while (true) {
+      var i = html.indexOf(marker, from);
+      if (i < 0) return null;
+      var start = html.indexOf('{', i);
+      if (start < 0) return null;
+      var depth = 0, inStr = false, esc = false, parsed = null;
+      for (var j = start; j < html.length; j++) {
+        var c = html[j];
+        if (inStr) {
+          if (esc) esc = false;
+          else if (c === '\\') esc = true;
+          else if (c === '"') inStr = false;
+        } else {
+          if (c === '"') inStr = true;
+          else if (c === '{') depth++;
+          else if (c === '}') {
+            depth--;
+            if (depth === 0) {
+              try { parsed = JSON.parse(html.slice(start, j + 1)); } catch (e) { parsed = null; }
+              break;
+            }
           }
         }
       }
+      if (parsed && (parsed.financial || parsed.stock_info)) return parsed;
+      from = i + marker.length;
     }
-    return null;
   }
-
 
   var core = {
     PERIOD_RE: PERIOD_RE,
@@ -1171,7 +1176,7 @@
       '<button data-role="chart-tsv" style="width:100%;margin-top:6px;padding:6px 0;border:1px solid #ff6a00;border-radius:6px;background:#fff7f0;color:#ff6a00;cursor:pointer">复制图表版 TSV（期间做行·正序）</button>' +
       '<button data-role="merge-tsv" style="width:100%;margin-top:6px;padding:6px 0;border:0;border-radius:6px;background:#222;color:#fff;cursor:pointer">复制三表合并底表 TSV</button>' +
       '<div style="border-top:1px solid #eee;margin-top:10px;padding-top:8px">' +
-      '<div style="font-weight:600;margin-bottom:2px">K线导出 <span style="color:#bbb;font-weight:400;font-size:11px">v0.4.0</span></div>' +
+      '<div style="font-weight:600;margin-bottom:2px">K线导出 <span style="color:#bbb;font-weight:400;font-size:11px">v0.4.1</span></div>' +
       '<div data-role="kstatus" style="color:#888;font-size:12px;margin-bottom:6px">尚未捕获：首屏数据未走请求，切到其他周期再切回即可捕获</div>' +
       '<div style="display:flex;gap:6px">' +
       '<button data-role="kcsv" style="flex:1;padding:6px 0;border:0;border-radius:6px;background:#ff6a00;color:#fff;cursor:pointer">下载 CSV</button>' +
@@ -1222,6 +1227,10 @@
       { name: '现金流量表', seg: 'financials-cash-flow' }
     ];
     function fetchStatement(seg) {
+      if (location.pathname.endsWith(seg) && window.__INITIAL_STATE__ &&
+          window.__INITIAL_STATE__.financial) {
+        return Promise.resolve(financialStateToMatrix(window.__INITIAL_STATE__.financial));
+      }
       var path = location.pathname.replace(/financials-[a-z-]+$/, seg);
       if (path === location.pathname) path = location.pathname.replace(/\/?$/, '/' + seg);
       return fetch(path, { credentials: 'include' })

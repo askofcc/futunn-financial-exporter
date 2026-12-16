@@ -333,6 +333,9 @@ assert.strictEqual(merged[1][2], '', '缺失期为空');
 const extracted = core.extractInitialState(
   '<script>window.__INITIAL_STATE__={"a":{"b":"}not end"},"financial":{"x":1}};</script>');
 assert.strictEqual(extracted.financial.x, 1, '初始状态提取应处理字符串内花括号');
+const extracted2 = core.extractInitialState(
+  'var x="__INITIAL_STATE__";<script>window.__INITIAL_STATE__={"stock_info":{"a":1}};</script>');
+assert.strictEqual(extracted2.stock_info.a, 1, '应跳过字符串里的假标记');
 console.log('三表合并: OK');
 
 console.log('全部测试通过');
